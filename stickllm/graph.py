@@ -23,6 +23,8 @@ Every per-channel gain and scale is folded into the next matmul's weights, so
 the device runs MatMul, MVN, Softmax, Sigmoid and a few reshapes, nothing else.
 """
 
+from pathlib import Path
+
 import numpy as np
 
 try:  # OpenVINO 2022.3, the last release with the Myriad plugin
@@ -34,6 +36,48 @@ except ImportError:  # 2025+, used to check graphs on the CPU plugin
 
 F16 = np.float16
 MASK_VALUE = -30000.0  # additive mask; finite so FP16 softmax never sees inf - inf
+
+
+BLOB_DIR = Path(__file__).resolve().parent.parent / "blobs"
+# Recover a stick left booted by a process that died without closing it. Needs
+# patches/0001-myriad-honor-force-reset.patch; stock 2022.3 ignores the option.
+RESET = {"MYRIAD_ENABLE_FORCE_RESET": "YES"}
+
+
+def device_options(device, profile=False, **myriad):
+    """Load options for `device`.
+
+    The stick gets the force reset plus any `myriad` options; profiling turns on
+    its per-stage timers, including the time it spends receiving inputs over USB.
+    Any other device is only for checking a graph against the CPU reference, so
+    it accumulates in f32 (an FP16 graph otherwise runs FP16 dot products on ARM).
+    """
+    if device == "MYRIAD":
+        options = dict(RESET, **myriad)
+        if profile:
+            options.update(PERF_COUNT="YES", MYRIAD_ENABLE_RECEIVING_TENSOR_TIME="YES")
+    else:
+        options = {"INFERENCE_PRECISION_HINT": "f32"}
+        if profile:
+            options["PERF_COUNT"] = "YES"
+    return options
+
+
+def stage_seconds(request, into):
+    """Add the last infer's device time per stage type to `into`; return the total.
+
+    Stages the Myriad runs on its neural compute engine are marked " · NCE";
+    the rest run on the SHAVE vector cores.
+    """
+    total = 0.0
+    for info in request.get_profiling_info():
+        if info.status != ov.ProfilingInfo.Status.EXECUTED:
+            continue
+        seconds = info.real_time.total_seconds()
+        key = info.node_type + (" · NCE" if "HwOp" in info.exec_type else "")
+        into[key] = into.get(key, 0.0) + seconds
+        total += seconds
+    return total
 
 
 def export_blob(compiled):

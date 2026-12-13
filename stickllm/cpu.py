@@ -69,7 +69,8 @@ class CpuLlama:
             h = h + o
             gate, up = np.split(L[f"l{i}_gate_up"] @ rms_norm(h, c.eps), 2)
             seen(f"l{i}_gate_up", np.concatenate([gate, up]))
-            down = L[f"l{i}_down"] @ (gate / (1 + np.exp(-gate)) * up)
+            silu = 0.5 * gate * (1 + np.tanh(0.5 * gate))  # gate * sigmoid(gate), without exp overflow
+            down = L[f"l{i}_down"] @ (silu * up)
             seen(f"l{i}_down", down)
             h = h + down
         logits = L["lm_head"] @ rms_norm(h, c.eps)

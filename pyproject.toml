@@ -18,6 +18,7 @@ dev = ["pytest", "torch", "transformers<5"]
 
 [project.scripts]
 stickllm = "stickllm.__main__:main"
+stickllm-demo = "stickllm.demo:main"
 
 [build-system]
 requires = ["setuptools>=64"]
@@ -25,6 +26,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["stickllm"]
+
+[tool.setuptools.package-data]
+stickllm = ["demo.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

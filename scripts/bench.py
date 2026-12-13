@@ -14,9 +14,8 @@ import gc
 import time
 
 import numpy as np
-from huggingface_hub import snapshot_download
 
-from stickllm.__main__ import MODELS
+from stickllm.models import MODELS, download
 
 STEPS = 64
 
@@ -70,9 +69,8 @@ def main():
     parser.add_argument("--weights", default="int4,int8", help="streamed models")
     parser.add_argument("--blocks", default="1,8", help="streamed models")
     args = parser.parse_args()
-    model = MODELS[args.model]
-    model_dir = snapshot_download(model["repo"], allow_patterns=["*.json", "*.safetensors"])
-    if model["streamed"]:
+    model_dir = download(args.model)
+    if MODELS[args.model]["streamed"]:
         streamed(model_dir, args.context, args.weights.split(","), [int(b) for b in args.blocks.split(",")])
     else:
         resident(model_dir, [int(c) for c in args.contexts.split(",")])

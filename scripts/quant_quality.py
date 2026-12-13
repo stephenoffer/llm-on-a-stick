@@ -1,25 +1,27 @@
 """What does quantizing the device's weights cost a model? Measured on the CPU.
 
-    .venv/bin/python scripts/quant_quality.py [--model REPO] [--formats int8,int4g32,...]
+    .venv/bin/python scripts/quant_quality.py [--model KEY] [--formats int8,int4g32,...]
 
 Every transformer matmul gets quantized and dequantized exactly as the stick
 would see it (the vocab projection stays float32: it runs on the host). Both
 models are teacher-forced along the float32 model's greedy answer to each
 calibration prompt, and the script reports how often the top token agrees, the
 mean cosine between logits, and the mean KL divergence of the next-token
-distribution.
+distribution. One float32 copy of the weights is held at a time, so a 3B model
+needs about 15 GB.
 """
 
 import argparse
+import gc
 import time
 
 import numpy as np
-from huggingface_hub import snapshot_download
 from tokenizers import Tokenizer
 
 from stickllm.calibrate import NEW_TOKENS, PROMPTS
 from stickllm.chat import encode, template_for
 from stickllm.cpu import CpuLlama
+from stickllm.models import MODELS, download
 from stickllm.quant import dequantize, parse_format, quantize
 from stickllm.weights import linear_weights, load_model
 
@@ -39,11 +41,11 @@ def log_softmax(x):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", default="unsloth/Llama-3.2-1B-Instruct")
+    parser.add_argument("--model", choices=MODELS, default="llama3.2-1b")
     parser.add_argument("--formats", default="int8,int4g32,int4g64,int4g128")
     args = parser.parse_args()
 
-    model_dir = snapshot_download(args.model, allow_patterns=["*.json", "*.safetensors"])
+    model_dir = download(args.model)
     config, weights = load_model(model_dir)
     tokenizer = Tokenizer.from_file(f"{model_dir}/tokenizer.json")
     template = template_for(tokenizer)
@@ -61,16 +63,18 @@ def main():
             expected.append(cpu.step(tokens[-1], len(tokens) - 1))
         sequences.append((tokens, prompt_len))
         ref_logits.append(np.stack(expected))  # predictions after the prompt and each answer token
-    print(f"{args.model}: {len(PROMPTS)} chats, {sum(len(r) for r in ref_logits)} scored positions")
+    del reference, cpu
+    gc.collect()
+    print(f"{MODELS[args.model]['name']}: {len(PROMPTS)} chats, {sum(len(r) for r in ref_logits)} scored positions")
     print(f"{'format':>9} {'bits/w':>6} {'top-1':>7} {'cosine':>8} {'KL':>8}   quantize")
 
     for name in args.formats.split(","):
         bits, group = parse_format(name)
+        quantized = linear_weights(config, weights, np.float32)
         start = time.perf_counter()
-        quantized = {
-            key: m if key == "lm_head" else dequantize(*quantize(m, bits, group or m.shape[1]))
-            for key, m in reference.items()
-        }
+        for key, m in quantized.items():  # in place, so only one copy is alive
+            if key != "lm_head":
+                quantized[key] = dequantize(*quantize(m, bits, group or m.shape[1]))
         seconds = time.perf_counter() - start
         agree, cosines, kls = [], [], []
         for (tokens, prompt_len), expected in zip(sequences, ref_logits):
@@ -81,7 +85,9 @@ def main():
             kls.append((np.exp(p) * (p - log_softmax(got.astype(np.float64)))).sum(-1))
         agree, cosines, kls = (np.concatenate(v) for v in (agree, cosines, kls))
         print(f"{name:>9} {bits_per_weight(bits, group):6.2f} {agree.mean():7.1%} {cosines.mean():8.5f} "
-              f"{kls.mean():8.4f}   {seconds:.0f}s")
+              f"{kls.mean():8.4f}   {seconds:.0f}s", flush=True)
+        del quantized
+        gc.collect()
 
 
 if __name__ == "__main__":

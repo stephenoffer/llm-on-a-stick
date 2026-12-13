@@ -2,6 +2,8 @@
 
     python -m stickllm                        SmolLM2-135M, resident on the stick
     python -m stickllm --model llama3.2-1b    Llama 3.2 1B, int4 weights streamed per layer
+    python -m stickllm --model granite4.2-3b  Granite 4.2 3B, LMArena's best at 3B parameters or fewer
+    stickllm-demo                             pop-up window: switch models, watch the hardware
     python -m stickllm --prompt "..."         answer one prompt and exit
     python -m stickllm --cpu                  same chat on the float32 numpy reference
 """
@@ -11,7 +13,6 @@ import time
 from collections import deque
 from pathlib import Path
 
-from huggingface_hub import snapshot_download
 from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
@@ -20,13 +21,8 @@ from rich.text import Text
 from tokenizers import Tokenizer
 
 from .chat import Conversation
+from .models import MODELS, download, load_engine
 
-# streamed: too big for the stick's 512 MB in FP16, so quantized weights are
-# uploaded layer by layer (stream.py) instead of compiled into the blob.
-MODELS = {
-    "smollm2-135m": {"repo": "HuggingFaceTB/SmolLM2-135M-Instruct", "name": "SmolLM2-135M-Instruct", "streamed": False},
-    "llama3.2-1b": {"repo": "unsloth/Llama-3.2-1B-Instruct", "name": "Llama-3.2-1B-Instruct", "streamed": True},
-}
 BARS = "▁▂▃▄▅▆▇█"
 
 
@@ -151,23 +147,11 @@ def main():
 
 def chat(console, args):
     model = MODELS[args.model]
-    model_dir = args.model_dir or snapshot_download(model["repo"], allow_patterns=["*.json", "*.safetensors"])
+    model_dir = args.model_dir or download(args.model)
     tokenizer = Tokenizer.from_file(str(Path(model_dir) / "tokenizer.json"))
     with console.status("waking up the stick..." if not args.cpu else "loading weights..."):
-        if args.cpu:
-            from .cpu import CpuLlama
-            from .weights import load_model
-
-            engine = CpuLlama(*load_model(model_dir), max_len=args.context)
-        elif model["streamed"]:
-            from .stream import StreamedLlama
-
-            engine = StreamedLlama(model_dir, max_len=args.context, weight_format=args.weights,
-                                   block=args.block, log=lambda m: console.log(m))
-        else:
-            from .stick import StickLlama
-
-            engine = StickLlama(model_dir, max_len=args.context, log=lambda m: console.log(m))
+        engine = load_engine(args.model, "numpy" if args.cpu else "MYRIAD", model_dir, context=args.context,
+                             weights=args.weights, block=args.block, log=lambda m: console.log(m))
     on_stick = not args.cpu
     console.print(banner(engine, on_stick, model["name"]))
 

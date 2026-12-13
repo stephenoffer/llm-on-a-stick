@@ -1,4 +1,6 @@
 """On the Neural Compute Stick 2 the logits must track the float32 reference.
+Where there is no stick, the same graph runs on the CPU plugin of a recent
+OpenVINO, which checks the graph itself.
 
 Both engines are fed the same tokens: a chat prompt, then the reference's own
 greedy continuation, so a disagreement at one position cannot derail the rest.
@@ -10,12 +12,10 @@ from tokenizers import Tokenizer
 
 from stickllm.chat import encode, template_for
 from stickllm.cpu import CpuLlama
+from stickllm.graph import ov
 from stickllm.weights import load_model
 
-ov = pytest.importorskip("openvino.runtime")
-pytestmark = pytest.mark.skipif(
-    "MYRIAD" not in ov.Core().available_devices, reason="no Neural Compute Stick 2 attached"
-)
+DEVICES = [d for d in ("MYRIAD", "CPU") if d in ov.Core().available_devices]
 
 PROMPT = "Write a haiku about a tiny computer that lives inside a USB stick."
 CONTEXT = 256  # the demo's default, so the compiled blob is shared
@@ -32,10 +32,11 @@ def cosine(a, b):
     return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
 
 
-def test_stick_tracks_reference(model_dir):
+@pytest.mark.parametrize("device", DEVICES or [pytest.param("none", marks=pytest.mark.skip("no OpenVINO device"))])
+def test_stick_tracks_reference(model_dir, device):
     from stickllm.stick import StickLlama
 
-    stick = StickLlama(model_dir, max_len=CONTEXT, log=lambda message: None)
+    stick = StickLlama(model_dir, max_len=CONTEXT, device=device, log=lambda message: None)
     cpu = CpuLlama(*load_model(model_dir), max_len=CONTEXT)
     tokenizer = Tokenizer.from_file(f"{model_dir}/tokenizer.json")
     tokens = encode(tokenizer, template_for(tokenizer).format([("user", PROMPT)]))

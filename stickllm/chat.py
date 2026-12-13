@@ -23,13 +23,15 @@ class ChatTemplate:
     end_of_turn: str  # the token the model emits when its turn is over
     system: str  # default system prompt
     system_header: str = ""  # put before every system prompt
+    assistant_prefix: str = ""  # put before every earlier assistant turn
 
     def format(self, turns, system=None):
         """The prompt for (role, text) turns, ending where the assistant speaks next."""
         content = self.system_header + (self.system if system is None else system)
         text = self.begin + self.turn.format(role="system", content=content)
         for role, message in turns:
-            text += self.turn.format(role=role, content=message)
+            prefix = self.assistant_prefix if role == "assistant" else ""
+            text += self.turn.format(role=role, content=prefix + message)
         return text + self.reply
 
 
@@ -48,13 +50,25 @@ LLAMA3 = ChatTemplate(  # Llama 3.x Instruct, as its tokenizer_config.json templ
     system="You are a helpful assistant.",
     system_header=f"Cutting Knowledge Date: December 2023\nToday Date: {datetime.date.today():%d %b %Y}\n\n",
 )
+GRANITE4 = ChatTemplate(  # Granite 4.x with thinking off: ChatML plus an empty <think></think>
+    begin="",
+    turn=CHATML.turn,
+    reply="<|im_start|>assistant\n<think></think>",
+    end_of_turn="<|im_end|>",
+    system="",
+    assistant_prefix="<think></think>",
+)
 
 
 def template_for(tokenizer):
     """The chat template that matches a tokenizer's special tokens."""
-    for template in (LLAMA3, CHATML):
-        if tokenizer.token_to_id(template.end_of_turn) is not None:
-            return template
+    def has(token):
+        return tokenizer.token_to_id(token) is not None
+
+    if has("<|eot_id|>"):
+        return LLAMA3
+    if has("<|im_end|>"):
+        return GRANITE4 if has("<think>") else CHATML
     raise ValueError("unknown chat format: the tokenizer has neither <|eot_id|> nor <|im_end|>")
 
 
@@ -106,7 +120,8 @@ class Conversation:
 
     def ask(self, text, max_new_tokens=200):
         """Answer `text`, yielding ("prefill", done, total, seconds) per prompt
-        chunk run and ("token", new_text, seconds) per generated token."""
+        chunk run and ("token", new_text, seconds) per generated token. Closing
+        the generator mid-reply keeps the reply so far as the assistant's turn."""
         turns = self.turns + [("user", text)]
         prompt = self._encode(turns)
         while len(prompt) + max_new_tokens > self.engine.max_len and len(turns) > 1:
@@ -129,18 +144,20 @@ class Conversation:
             yield "prefill", position + len(chunk) - reuse, len(prompt) - reuse, time.perf_counter() - start
 
         reply, shown = [], ""
-        for _ in range(max_new_tokens):
-            token = sample(logits, self.rng, self.temperature, self.top_p,
-                           reply[-64:], self.repetition_penalty)
-            if token == self.end_id:
-                break
-            reply.append(token)
-            start = time.perf_counter()
-            logits = self.engine.step(token, len(self.cached))
-            self.cached.append(token)
-            seconds = time.perf_counter() - start
-            text_so_far = self.tokenizer.decode(reply)
-            if not text_so_far.endswith("\ufffd"):  # wait for the rest of a multi-byte character
-                yield "token", text_so_far[len(shown):], seconds
-                shown = text_so_far
-        self.turns = turns + [("assistant", self.tokenizer.decode(reply))]
+        try:
+            for _ in range(max_new_tokens):
+                token = sample(logits, self.rng, self.temperature, self.top_p,
+                               reply[-64:], self.repetition_penalty)
+                if token == self.end_id:
+                    break
+                reply.append(token)
+                start = time.perf_counter()
+                logits = self.engine.step(token, len(self.cached))
+                self.cached.append(token)
+                seconds = time.perf_counter() - start
+                text_so_far = self.tokenizer.decode(reply)
+                if not text_so_far.endswith("\ufffd"):  # wait for the rest of a multi-byte character
+                    yield "token", text_so_far[len(shown):], seconds
+                    shown = text_so_far
+        finally:  # a reply cut short (the generator closed) still joins the conversation
+            self.turns = turns + [("assistant", self.tokenizer.decode(reply))]

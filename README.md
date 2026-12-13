@@ -9,9 +9,13 @@ The chat streams tokens with a live telemetry strip: the VPU die temperature (re
 the stick's own sensor), decode speed, per-token latency, context fill, and the bytes
 that cross USB on each step.
 
-It can also run **Llama 3.2 1B Instruct**, the smallest model on the LMArena text
-leaderboard, which is four times too big for the stick's 512 MB: its quantized weights
-stream over USB one layer at a time (see [Bigger models](#bigger-models-streaming-quantized-weights)).
+It can also run models far too big for the stick's 512 MB by streaming their quantized
+weights over USB one layer at a time (see [Bigger models](#bigger-models-streaming-quantized-weights)):
+**Llama 3.2 1B Instruct**, the smallest model on the LMArena text leaderboard, and
+**Granite 4.2 3B**, the best-ranked model there with 3B parameters or fewer.
+
+`stickllm-demo` opens a window to switch between the three models and watch the hardware
+while they chat (see [The pop-up demo](#the-pop-up-demo)).
 
 ## What it took
 
@@ -82,8 +86,10 @@ The stick has 512 MB of DRAM, shared by the firmware, working buffers and weight
 SmolLM2-135M's 270 MB of FP16 weights fit; a model twice that size cannot. Nothing that
 small is on [LMArena's text leaderboard](https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset)
 (2026-11-22 snapshot, 427 models): the smallest ranked model is Llama 3.2 1B Instruct
-(rating 1054.6, rank 400), and the best small one is IBM's Granite 4.2 3B (1292.6,
-rank 264). Llama 3.2 1B's transformer alone is 2 GB in FP16.
+(rating 1054.6, rank 400), and the best-ranked with 3B parameters or fewer is IBM's
+Granite 4.2 3B (1292.6, rank 264). The two small models just above it, Gemma 3n E4B
+(1305.7) and Granite 4.2 8B (1318.5), hold 8B parameters each. Llama 3.2 1B's
+transformer alone is 2 GB in FP16; Granite 4.2 3B's is 6.3 GB.
 
 Things I tried or checked:
 
@@ -127,12 +133,50 @@ Checked so far without the stick (it hung, see Troubleshooting):
 - The same engine code on OpenVINO 2026.5's CPU plugin matches the float32 reference with
   the same dequantized weights at cosine 0.99999 per position, with the same top token
   every time, in both formats (`tests/test_stream.py`).
-- Driven through the chat loop there, int4 Llama 3.2 1B answers "What is the capital of
-  France?" with "The capital of France is Paris."
+- Driven through the chat loop there, int4 Llama 3.2 1B and int4 Granite 4.2 3B both
+  answer "What is the capital of France?" with "The capital of France is Paris."
+- The numpy reference for Granite (its embedding, attention, residual and logit
+  multipliers folded into the weights) matches Hugging Face transformers on a 30-token
+  chat: largest logit difference 2.1e-4, same top token at every position.
 
-Not measured yet: speed on the stick. Each token moves 547 MB (int4) over USB, so USB
-throughput will set the pace; `scripts/probe_device.py` measures it, along with the
+Not measured yet: speed on the stick. Each token moves 547 MB (Llama, int4) or 1,769 MB
+(Granite, int4) over USB, so USB throughput will set the pace; `scripts/probe_device.py` measures it, along with the
 cost of unpacking on the SHAVE cores and how much resident memory is free.
+
+## The pop-up demo
+
+```bash
+.venv/bin/stickllm-demo
+```
+
+![Granite 4.2 3B in the demo, running the stick's streamed graph on the OpenVINO CPU plugin](docs/demo-granite-cpu-plugin.png)
+
+*Granite 4.2 3B answering through the stick's int4 layer graph. The stick was hung when
+this was taken, so the graph ran on OpenVINO 2026.5's CPU plugin; the speeds are the
+Mac's, not the stick's.*
+
+Pick a model and where to run it, then chat:
+
+- **Models**: SmolLM2 135M (resident FP16), Llama 3.2 1B and Granite 4.2 3B (streamed,
+  int4 or int8), with their LMArena ratings.
+- **Devices**: the stick, the OpenVINO CPU plugin if the installed OpenVINO has one (it
+  runs the stick's exact graph, as a check), or the float32 numpy reference. Rescan
+  finds a stick plugged in after the window opened.
+- **Speed**: decode and prompt tokens per second, and a latency chart per token.
+- **Hardware**: VPU die temperature from the stick's sensor, the share of each pass the
+  device spends executing (from OpenVINO's per-stage counters, with the device-side USB
+  receive time broken out), the payload rate, host CPU and memory, and context fill.
+- **Where each pass goes**: device time per stage type, plus the time spent outside the
+  device's stages (host work and the USB link).
+- **Layer pipeline**: for streamed models, a cell per layer that lights up as each layer
+  finishes, shaded by how long it took.
+
+The window is a Chrome app window if Chrome is installed, else a browser tab. The server
+listens on 127.0.0.1 only. It opens the window on a one-time link that sets an HttpOnly,
+SameSite=Strict session cookie; every other request needs that cookie and a 127.0.0.1
+`Host`, and POSTs need a same-origin `Origin`, so other web pages can't drive the stick.
+Quitting (the button or Ctrl-C) waits for the pass in flight, because killing a process
+mid-inference can hang the stick.
 
 ## Quick start
 
@@ -155,6 +199,8 @@ stickllm --cpu                                       # same chat on the float32 
 stickllm --save-svg docs/demo.svg                    # record the session as an SVG
 stickllm --model llama3.2-1b                         # Llama 3.2 1B, int4 weights streamed per layer
 stickllm --model llama3.2-1b --weights int8          # twice the USB traffic, near-lossless
+stickllm --model granite4.2-3b                       # Granite 4.2 3B: 1.8 GB per pass in int4
+stickllm-demo                                        # the pop-up window
 ```
 
 ## Layout
@@ -168,8 +214,10 @@ stickllm --model llama3.2-1b --weights int8          # twice the USB traffic, ne
 | `stickllm/stream.py` | the streamed engine: one layer graph, weights as inputs, blocks of tokens |
 | `stickllm/calibrate.py` | the plugin's weight-shift formula and the overflow check |
 | `stickllm/stick.py` | compiles or loads the blob, owns the KV cache, runs a step |
-| `stickllm/chat.py` | chat templates (ChatML, Llama 3), sampling, multi-turn cache reuse |
+| `stickllm/chat.py` | chat templates (ChatML, Llama 3, Granite 4), sampling, multi-turn cache reuse |
+| `stickllm/models.py` | the model list (with LMArena ratings) and `load_engine` |
 | `stickllm/__main__.py` | the terminal demo |
+| `stickllm/demo.py`, `demo.html` | the pop-up demo: local server and page |
 | `scripts/build_openvino.sh` | clone, patch and build OpenVINO 2022.3.2 with MYRIAD |
 | `scripts/quant_quality.py` | what each weight format costs a model, on the CPU |
 | `scripts/probe_device.py` | USB bandwidth, SHAVE unpack cost and free memory on the stick |
@@ -191,8 +239,11 @@ stickllm --model llama3.2-1b --weights int8          # twice the USB traffic, ne
 - `test_quant.py`: int4 packing round-trips through the device's FP16 arithmetic.
 - `test_stream.py`: the streamed engine tracks the reference on any OpenVINO device
   present (the stick, or a recent OpenVINO's CPU plugin).
-- `test_stick.py`: on the stick, logits track the reference at every position (skipped
-  without a stick).
+- `test_stick.py`: the resident engine's logits track the reference at every position,
+  on the stick or a recent OpenVINO's CPU plugin.
+- `test_demo.py`: the demo server refuses requests without the session cookie, from
+  another `Host` or another `Origin`, and rejects bad input; a chat turn streams through
+  it on the numpy reference.
 
 ## Troubleshooting
 
@@ -208,6 +259,6 @@ stickllm --model llama3.2-1b --weights int8          # twice the USB traffic, ne
 - The context is fixed when the graph compiles (`--context`, default 256 tokens). The
   whole KV cache crosses USB on every step, so a longer context costs latency on every
   token, not just memory. When a chat outgrows it, the oldest turns are dropped.
-- The prompt runs one token per step. A second graph that batches the prompt would need
+- On the resident engine the prompt runs one token per step. A second graph that batches the prompt would need
   its own copy of the weights, and two copies don't fit in the stick's 512 MB.
 - SmolLM2-135M is small. It is fluent and often wrong.

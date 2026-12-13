@@ -9,16 +9,11 @@ import numpy as np
 from tokenizers import Tokenizer
 
 from . import calibrate, cpu, graph, weights as weights_module
-from .graph import F16, MASK_VALUE, build_decode_graph, export_blob, ov
+from .graph import BLOB_DIR, F16, MASK_VALUE, build_decode_graph, device_options, export_blob, ov, stage_seconds
 from .weights import linear_weights, load_model, rope_cos_sin, rope_inv_freq
 
-BLOB_DIR = Path(__file__).resolve().parent.parent / "blobs"
-# Recover a stick left booted by a process that died without closing it. Needs
-# patches/0001-myriad-honor-force-reset.patch; stock 2022.3 ignores the option.
-RESET = {"MYRIAD_ENABLE_FORCE_RESET": "YES"}
 
-
-def _blob_path(model_dir, config, max_len):
+def _blob_path(model_dir, config, max_len, device):
     """Compiled blobs are keyed on the code that shapes them, the model and the cache size."""
     key = hashlib.sha256()
     for module in (graph, calibrate, cpu, weights_module):
@@ -26,7 +21,7 @@ def _blob_path(model_dir, config, max_len):
     key.update(repr((config, max_len)).encode())
     for shard in sorted(Path(model_dir).glob("*.safetensors")):
         key.update(f"{shard.name}:{shard.stat().st_size}".encode())
-    return BLOB_DIR / f"decode-ctx{max_len}-{key.hexdigest()[:12]}.blob"
+    return BLOB_DIR / f"decode-{device.lower()}-ctx{max_len}-{key.hexdigest()[:12]}.blob"
 
 
 class StickLlama:
@@ -36,19 +31,23 @@ class StickLlama:
     memory once, so a step writes a few rows in place and calls infer().
     """
 
-    def __init__(self, model_dir, max_len=256, device="MYRIAD", log=print):
+    def __init__(self, model_dir, max_len=256, device="MYRIAD", log=print, profile=False):
+        """`device` is "MYRIAD" (the stick) or another OpenVINO device used to check
+        the graph. With `profile`, last_pass also holds the device's time per stage."""
         self.config, weights = load_model(model_dir)
         c = self.config
         self.max_len = max_len
         self.device = device
+        self.profile = profile
         self.core = ov.Core()
+        self.last_pass = {}
 
-        blob = _blob_path(model_dir, c, max_len)
+        blob = _blob_path(model_dir, c, max_len, device)
         notes = blob.with_suffix(".json")  # what calibration decided, for display
         start = time.perf_counter()
         if blob.exists() and notes.exists():
             log(f"loading compiled blob {blob.name}")
-            compiled = self.core.import_model(blob.read_bytes(), device, RESET)
+            compiled = self.core.import_model(blob.read_bytes(), device, device_options(device, profile))
             decided = json.loads(notes.read_text())
         else:
             linears = linear_weights(c, weights)
@@ -58,7 +57,8 @@ class StickLlama:
             off_hw = calibrate.hw_blacklist(linears, ranges)
             log(f"running {len(off_hw)} of {len(linears)} matmuls on SHAVE cores: {', '.join(off_hw) or 'none'}")
             log(f"compiling for {device} (first run only, cached to {blob.name})")
-            options = dict(RESET, MYRIAD_HW_BLACK_LIST=",".join(off_hw)) if off_hw else RESET
+            extra = {"MYRIAD_HW_BLACK_LIST": ",".join(off_hw)} if off_hw else {}
+            options = device_options(device, profile, **extra)
             compiled = self.core.compile_model(build_decode_graph(c, linears, max_len), device, options)
             blob.parent.mkdir(exist_ok=True)
             blob.write_bytes(export_blob(compiled))
@@ -102,7 +102,13 @@ class StickLlama:
         self.mask[0, 0, :position] = 0
         self.mask[0, 0, position : self.max_len] = MASK_VALUE
 
+        start = time.perf_counter()
         self.request.infer()
+        stages = {}
+        self.last_pass = {
+            "seconds": time.perf_counter() - start, "tokens": 1, "usb_bytes": self.usb_bytes_per_step,
+            "device_seconds": stage_seconds(self.request, stages) if self.profile else None, "stages": stages,
+        }
 
         kv = self.request.get_tensor("kv").data.reshape(c.layers, 2, c.kv_heads, c.head_dim)
         self.k_cache[:, :, position] = kv[:, 0]
@@ -110,5 +116,5 @@ class StickLlama:
         return self.request.get_tensor("logits").data[0].astype(np.float32)
 
     def temperature(self):
-        """Die temperature of the Myriad X in degrees Celsius."""
-        return float(self.core.get_property(self.device, "DEVICE_THERMAL"))
+        """Die temperature of the Myriad X in degrees Celsius (None off the stick)."""
+        return float(self.core.get_property(self.device, "DEVICE_THERMAL")) if self.device == "MYRIAD" else None

@@ -20,16 +20,15 @@ Formats (see quant.py for how codes are chosen):
 """
 
 import hashlib
-import json
 import time
 from pathlib import Path
 
 import numpy as np
 
 from . import graph, quant, weights as weights_module
-from .graph import F16, MASK_VALUE, _i64, _rms_norm, _rotate_half_matrix, export_blob, op, ov
+from .graph import (BLOB_DIR, F16, MASK_VALUE, _i64, _rms_norm, _rotate_half_matrix, device_options, export_blob,
+                    op, ov, stage_seconds)
 from .quant import dequantize, pack_int4, parse_format, quantize, unpack_int4
-from .stick import BLOB_DIR, RESET
 from .weights import linear_weights, load_model, rope_cos_sin, rope_inv_freq
 
 MATMULS = ("qkv", "o", "gate_up", "down")
@@ -171,13 +170,17 @@ class StreamedLlama:
     """A Llama whose layers run one after another on the stick, weights streamed.
 
     `step(token, position)` and `run(tokens, start)` match the other engines;
-    `run` takes up to `block` tokens per upload of the weights.
+    `run` takes up to `block` tokens per upload of the weights. After each pass,
+    last_pass holds its timings: per layer, and with `profile` per device stage.
+    `on_layer(index, seconds)`, if set, is called as each layer finishes.
     """
 
-    def __init__(self, model_dir, max_len=256, weight_format="int4", block=8, device="MYRIAD", log=print):
+    def __init__(self, model_dir, max_len=256, weight_format="int4", block=8, device="MYRIAD", log=print,
+                 profile=False):
         self.config, weights = load_model(model_dir)
         c = self.config
         self.max_len, self.block, self.device, self.weight_format = max_len, block, device, weight_format
+        self.profile, self.on_layer, self.last_pass = profile, None, {}
         bits, group = parse_format(weight_format)
         if bits == 8 and group:
             raise ValueError("streamed int8 is per output channel: use 'int8'")
@@ -207,9 +210,7 @@ class StreamedLlama:
             np.savez(packed_path, **{f"{i}.{k}": a for i, layer in enumerate(self.layers) for k, a in layer.items()})
         del linears
 
-        # Any other device is for checking the graph against the CPU reference: there,
-        # accumulate in f32 (an FP16 graph otherwise runs FP16 dot products on ARM).
-        options = RESET if device == "MYRIAD" else {"INFERENCE_PRECISION_HINT": "f32"}
+        options = device_options(device, profile)
         blob = BLOB_DIR / f"layer-{device.lower()}-{weight_format}-b{block}-ctx{max_len}-{_cache_key(model_dir, c, bits, group, block, max_len)}.blob"
         if blob.exists():
             log(f"loading compiled layer graph {blob.name}")
@@ -256,19 +257,33 @@ class StreamedLlama:
         self.cos[:], self.sin[:], self.mask[:] = block_inputs(c, self.inv_freq, start, self.block, self.max_len)
         self.h[:] = 0
         self.h[:n] = self.embed[tokens]
+        pass_start, layer_seconds, stages, device_seconds = time.perf_counter(), [], {}, 0.0
         for i, tensors in enumerate(self._tensors):
+            layer_start = time.perf_counter()
             for name, tensor in tensors.items():
                 self.request.set_tensor(name, tensor)
             self.request.infer()
+            if self.profile:
+                device_seconds += stage_seconds(self.request, stages)
+            layer_seconds.append(time.perf_counter() - layer_start)
+            if self.on_layer:
+                self.on_layer(i, layer_seconds[-1])
             kv = self.request.get_tensor("kv").data
             self.k_cache[i, :, start:start + n] = kv[0, :, :n]
             self.v_cache[i, :, start:start + n] = kv[1, :, :n]
             self.h[:] = self.request.get_tensor("h_out").data
         last = self.h[n - 1].astype(np.float32)
-        return self.lm_head @ (last / np.sqrt(np.mean(last * last) + c.eps))
+        logits = self.lm_head @ (last / np.sqrt(np.mean(last * last) + c.eps))
+        self.last_pass = {
+            "seconds": time.perf_counter() - pass_start, "tokens": n, "usb_bytes": self.usb_bytes_per_step,
+            "layer_seconds": layer_seconds, "device_seconds": device_seconds if self.profile else None,
+            "stages": stages,
+        }
+        return logits
 
     def step(self, token, position):
         return self.run([token], position)
 
     def temperature(self):
-        return float(self.core.get_property(self.device, "DEVICE_THERMAL"))
+        """Die temperature of the Myriad X in degrees Celsius (None off the stick)."""
+        return float(self.core.get_property(self.device, "DEVICE_THERMAL")) if self.device == "MYRIAD" else None

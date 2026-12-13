@@ -75,6 +75,19 @@ def test_matches_cpu_reference(model_dir, device, weight_format):
     assert all(agree)
 
 
+@pytest.mark.parametrize("device", DEVICES or [pytest.param("none", marks=pytest.mark.skip("no OpenVINO device"))])
+def test_last_pass_reports_timings(model_dir, device):
+    engine = StreamedLlama(model_dir, max_len=CONTEXT, weight_format="int4", block=BLOCK, device=device,
+                           log=lambda _: None, profile=True)
+    finished = []
+    engine.on_layer = lambda index, seconds: finished.append(index)
+    engine.run([1, 2, 3], 0)
+    last = engine.last_pass
+    assert finished == list(range(engine.config.layers)) and len(last["layer_seconds"]) == engine.config.layers
+    assert last["tokens"] == 3 and last["usb_bytes"] == engine.usb_bytes_per_step
+    assert 0 < last["device_seconds"] <= last["seconds"] and last["stages"]
+
+
 @pytest.mark.parametrize("weight_format", ["int8", "int4", "int4g64"])
 def test_pack_matmul_round_trips(weight_format):
     from stickllm.quant import dequantize, quantize
