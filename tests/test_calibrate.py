@@ -4,7 +4,7 @@ are FP16 exponent fields minus 15 and the mean skips zeros (exponent -15)."""
 
 import numpy as np
 
-from stickllm.calibrate import FP16_MAX, HEADROOM, hw_blacklist, plugin_weight_shift
+from stickllm.calibrate import FP16_MAX, HEADROOM, hw_blacklist, output_shift, plugin_weight_shift
 
 
 def f16(*values):
@@ -41,3 +41,16 @@ def test_blacklist_flags_only_layers_that_would_saturate():
     linears = {"small": f16(0.01, 0.01), "sink": f16(0.01, 0.01)}  # both shift 7
     limit = FP16_MAX / HEADROOM / 2 ** 7
     assert hw_blacklist(linears, {"small": limit * 0.9, "sink": limit * 1.1}) == ["sink"]
+
+
+def test_imprecise_kinds_always_run_on_shave():
+    linears = {name: f16(0.01, 0.01) for name in ("l0_qkv", "l0_o", "l0_gate_up", "l0_down", "lm_head")}
+    assert hw_blacklist(linears, dict.fromkeys(linears, 1.0)) == ["l0_down", "l0_gate_up", "l0_o"]
+
+
+def test_output_shift_keeps_headroom_inside_fp16():
+    for output_range in (0.01, 1.0, 37.0, 1000.0):
+        k = output_shift(output_range)
+        assert output_range * 2.0 ** k * HEADROOM <= FP16_MAX < output_range * 2.0 ** (k + 1) * HEADROOM or k == 14
+    assert output_shift(1e-9) == 14  # capped: 2**-14 is the smallest normal FP16
+    assert output_shift(30000.0) == 0  # never scaled down

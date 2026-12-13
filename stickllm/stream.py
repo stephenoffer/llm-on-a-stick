@@ -17,6 +17,14 @@ Formats (see quant.py for how codes are chosen):
          FP16. Each group's partial product x/8 @ q (bounded by sum|x| over the
          group, since |q| <= 8) is multiplied by its scale (stored times 8),
          and the groups are summed; W itself is never materialized.
+
+The Myriad flushes FP16 subnormals (below 2**-14) to zero, inputs and products
+alike. Left alone that zeroes whole rows: the query rows carry the 1/sqrt(d)
+attention scale, so their int8 scales go down to 3e-5. Each matmul's scales are
+therefore stored times 2**k and its output multiplied by 2**-k (exact), with k
+the largest that keeps the matmul's output range, measured on the CPU reference
+with 4x headroom, inside FP16. Larger values also keep the products clear of
+the flush.
 """
 
 import hashlib
@@ -25,7 +33,9 @@ from pathlib import Path
 
 import numpy as np
 
-from . import graph, quant, weights as weights_module
+from tokenizers import Tokenizer
+
+from . import calibrate, cpu, graph, quant, weights as weights_module
 from .graph import (BLOB_DIR, F16, MASK_VALUE, _i64, _rms_norm, _rotate_half_matrix, device_options, export_blob,
                     op, ov, stage_seconds)
 from .quant import dequantize, pack_int4, parse_format, quantize, unpack_int4
@@ -42,23 +52,28 @@ def matmul_shapes(config):
             "gate_up": (2 * c.ffn, c.hidden), "down": (c.hidden, c.ffn)}
 
 
-def pack_matmul(weight, bits, group):
-    """The two device inputs for weight [out, in]: (codes uint8, scales FP16).
+def pack_matmul(weight, bits, group, shift=0):
+    """The device inputs for weight [out, in]: (codes uint8, scales FP16, unscale FP16 [1]).
 
     int8: codes [out, in] biased by 128, scales [out, 1].
     int4: codes [in / 2, out] as quant.pack_int4, scales [in / group, out] times 8.
+    Scales are stored times 2**shift; the device multiplies the output by unscale = 2**-shift.
     """
     q, scale = quantize(weight, bits, group)
+    scale = scale * 2.0 ** shift
+    unscale = np.array([2.0 ** -shift], F16)
     if bits == 8:
-        return (q.astype(np.int16) + 128).astype(np.uint8), scale.astype(F16)
-    return pack_int4(q), np.ascontiguousarray(scale.T * 8, dtype=F16)
+        return (q.astype(np.int16) + 128).astype(np.uint8), scale.astype(F16), unscale
+    return pack_int4(q), np.ascontiguousarray(scale.T * 8, dtype=F16), unscale
 
 
-def unpack_matmul(codes, scales, bits):
+def unpack_matmul(codes, scales, unscale, bits):
     """float32 [out, in]: the weight pack_matmul's output stands for."""
     if bits == 8:
-        return dequantize(codes.astype(np.int16) - 128, scales.astype(np.float32))
-    return dequantize(unpack_int4(codes), scales.T.astype(np.float32) / 8)
+        weight = dequantize(codes.astype(np.int16) - 128, scales.astype(np.float32))
+    else:
+        weight = dequantize(unpack_int4(codes), scales.T.astype(np.float32) / 8)
+    return weight * np.float32(unscale[0])
 
 
 def _scalar(value):
@@ -70,19 +85,21 @@ def _axis(n):
 
 
 def _qlinear(x, tokens, shape, bits, group, name, params):
-    """x [tokens, in] @ W^T, with W arriving quantized as inputs {name}_codes and {name}_scales."""
+    """x [tokens, in] @ W^T, with W arriving quantized as inputs {name}_codes,
+    {name}_scales and {name}_unscale (see pack_matmul)."""
     out, inp = shape
+    unscale = op.parameter([1], F16, name=f"{name}_unscale")
     if bits == 8:
         codes = op.parameter([out, inp], np.uint8, name=f"{name}_codes")
         scales = op.parameter([out, 1], F16, name=f"{name}_scales")
-        params += [codes, scales]
+        params += [codes, scales, unscale]
         w = op.multiply(op.add(op.convert(codes, "f16"), _scalar(-128.0)), scales)
-        return op.matmul(x, w, False, True)
+        return op.multiply(op.matmul(x, w, False, True), unscale)
 
     groups = inp // group // 2  # per half
     codes = op.parameter([inp // 2, out], np.uint8, name=f"{name}_codes")
     scales = op.parameter([2 * groups, out], F16, name=f"{name}_scales")
-    params += [codes, scales]
+    params += [codes, scales, unscale]
     v = op.convert(codes, "f16")
     high = op.floor(op.add(op.multiply(v, _scalar(1 / 16)), _scalar(-8.0)))
     low = op.add(v, op.add(op.multiply(high, _scalar(-16.0)), _scalar(-136.0)))
@@ -93,7 +110,7 @@ def _qlinear(x, tokens, shape, bits, group, name, params):
     part_low = op.matmul(x_low, op.reshape(low, _i64(groups, group, out), False), False, False)
     part_high = op.matmul(x_high, op.reshape(high, _i64(groups, group, out), False), False, False)
     total = op.add(op.multiply(part_low, s_low), op.multiply(part_high, s_high))  # [groups, tokens, out]
-    return op.reduce_sum(total, _i64(0), False)
+    return op.multiply(op.reduce_sum(total, _i64(0), False), unscale)
 
 
 def build_layer_graph(config, bits, group, block, max_len):
@@ -102,7 +119,7 @@ def build_layer_graph(config, bits, group, block, max_len):
     Inputs:  h [block, hidden]; cos, sin [block, heads + 2*kv_heads, head_dim];
              mask [1, block * heads/kv_heads, max_len + block], rows ordered
              (token, head within its KV group); past_k, past_v [kv_heads, max_len,
-             head_dim]; {matmul}_codes and {matmul}_scales for qkv, o, gate_up, down.
+             head_dim]; {matmul}_codes, _scales and _unscale for qkv, o, gate_up, down.
     Outputs: h_out [block, hidden]; kv [2, kv_heads, block, head_dim].
     """
     c, S, T = config, block, max_len
@@ -157,7 +174,7 @@ def block_inputs(config, inv_freq, start, block, max_len):
 
 def _cache_key(model_dir, config, *extra):
     key = hashlib.sha256()
-    for module in (graph, quant, weights_module):
+    for module in (calibrate, cpu, graph, quant, weights_module):
         key.update(Path(module.__file__).read_bytes())
     key.update(Path(__file__).read_bytes())
     key.update(repr((config,) + extra).encode())
@@ -190,7 +207,6 @@ class StreamedLlama:
         linears = linear_weights(c, weights, np.float32)
         self.embed = weights["model.embed_tokens.weight"]
         self.lm_head = linears.pop("lm_head")  # float32 on the host
-        del weights
 
         packed_path = BLOB_DIR / f"weights-{weight_format}-{_cache_key(model_dir, c, bits, group)}.npz"
         if packed_path.exists():
@@ -198,17 +214,22 @@ class StreamedLlama:
             stored = np.load(packed_path)
             self.layers = [{k: stored[f"{i}.{k}"] for k in self._input_names()} for i in range(c.layers)]
         else:
+            log("measuring each matmul's output range on the CPU reference (first run only)")
+            tokenizer = Tokenizer.from_file(str(Path(model_dir) / "tokenizer.json"))
+            ranges = calibrate.output_ranges(c, weights, tokenizer, max_len, dict(linears, lm_head=self.lm_head))
             log(f"quantizing {c.layers} layers to {weight_format} (first run only)")
             self.layers = []
             for i in range(c.layers):
                 layer = {}
                 for name in MATMULS:
                     weight = linears.pop(f"l{i}_{name}")
-                    layer[f"{name}_codes"], layer[f"{name}_scales"] = pack_matmul(weight, bits, group or weight.shape[1])
+                    shift = calibrate.output_shift(ranges[f"l{i}_{name}"])
+                    layer[f"{name}_codes"], layer[f"{name}_scales"], layer[f"{name}_unscale"] = pack_matmul(
+                        weight, bits, group or weight.shape[1], shift)
                 self.layers.append(layer)
             BLOB_DIR.mkdir(exist_ok=True)
             np.savez(packed_path, **{f"{i}.{k}": a for i, layer in enumerate(self.layers) for k, a in layer.items()})
-        del linears
+        del linears, weights
 
         options = device_options(device, profile)
         blob = BLOB_DIR / f"layer-{device.lower()}-{weight_format}-b{block}-ctx{max_len}-{_cache_key(model_dir, c, bits, group, block, max_len)}.blob"
@@ -244,7 +265,7 @@ class StreamedLlama:
 
     @staticmethod
     def _input_names():
-        return [f"{name}_{part}" for name in MATMULS for part in ("codes", "scales")]
+        return [f"{name}_{part}" for name in MATMULS for part in ("codes", "scales", "unscale")]
 
     def run(self, tokens, start):
         """Run up to `block` tokens at positions start, start+1, ...; return the

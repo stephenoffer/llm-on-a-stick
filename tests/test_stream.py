@@ -24,7 +24,8 @@ def dequantized(engine):
     linears = {"lm_head": engine.lm_head}
     for i, layer in enumerate(engine.layers):
         for name in MATMULS:
-            linears[f"l{i}_{name}"] = unpack_matmul(layer[f"{name}_codes"], layer[f"{name}_scales"], bits)
+            linears[f"l{i}_{name}"] = unpack_matmul(
+                layer[f"{name}_codes"], layer[f"{name}_scales"], layer[f"{name}_unscale"], bits)
     return linears
 
 
@@ -89,13 +90,28 @@ def test_last_pass_reports_timings(model_dir, device):
 
 
 @pytest.mark.parametrize("weight_format", ["int8", "int4", "int4g64"])
-def test_pack_matmul_round_trips(weight_format):
+@pytest.mark.parametrize("shift", [0, 6])
+def test_pack_matmul_round_trips(weight_format, shift):
     from stickllm.quant import dequantize, quantize
     from stickllm.stream import pack_matmul
 
     bits, group = parse_format(weight_format)
     w = np.random.default_rng(0).standard_normal((96, 256)).astype(np.float32) * 0.05
-    codes, scales = pack_matmul(w, bits, group or 256)
+    codes, scales, unscale = pack_matmul(w, bits, group or 256, shift)
     assert codes.flags.c_contiguous and scales.flags.c_contiguous
+    assert unscale.dtype == np.float16 and float(unscale[0]) == 2.0 ** -shift
     expected = dequantize(*quantize(w, bits, group or 256))
-    np.testing.assert_allclose(unpack_matmul(codes, scales, bits), expected, rtol=2e-3, atol=1e-6)
+    np.testing.assert_allclose(unpack_matmul(codes, scales, unscale, bits), expected, rtol=2e-3, atol=1e-6)
+
+
+def test_shift_lifts_tiny_scales_out_of_the_subnormals():
+    """The Myriad flushes FP16 subnormals to zero: a row whose scale is one vanishes."""
+    from stickllm.calibrate import output_shift
+    from stickllm.stream import pack_matmul
+
+    w = np.random.default_rng(0).standard_normal((64, 128)).astype(np.float32) * 1e-3  # scales ~3e-5
+    _, unshifted, _ = pack_matmul(w, 8, 128)
+    assert unshifted.min() < 2.0 ** -14
+    output_range = float(np.abs(w).sum(1).max())  # bounds |w @ x| for |x| <= 1
+    _, scales, _ = pack_matmul(w, 8, 128, output_shift(output_range))
+    assert scales.min() >= 2.0 ** -14
