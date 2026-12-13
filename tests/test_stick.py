@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from tokenizers import Tokenizer
 
-from stickllm.chat import format_prompt
+from stickllm.chat import encode, template_for
 from stickllm.cpu import CpuLlama
 from stickllm.weights import load_model
 
@@ -37,7 +37,8 @@ def test_stick_tracks_reference(model_dir):
 
     stick = StickLlama(model_dir, max_len=CONTEXT, log=lambda message: None)
     cpu = CpuLlama(*load_model(model_dir), max_len=CONTEXT)
-    tokens = Tokenizer.from_file(f"{model_dir}/tokenizer.json").encode(format_prompt([("user", PROMPT)])).ids
+    tokenizer = Tokenizer.from_file(f"{model_dir}/tokenizer.json")
+    tokens = encode(tokenizer, template_for(tokenizer).format([("user", PROMPT)]))
     cosines, agree = [], []
     for position in range(len(tokens) + NEW_TOKENS):
         expected = cpu.step(tokens[position], position)

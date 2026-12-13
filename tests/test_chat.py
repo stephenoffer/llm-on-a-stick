@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from tokenizers import Tokenizer
 
-from stickllm.chat import END_OF_TURN, Conversation, format_prompt, sample
+from stickllm.chat import CHATML, Conversation, encode, sample
 
 
 class ScriptedEngine:
@@ -41,7 +41,7 @@ def run(conversation, text):
 
 
 def make(tokenizer, max_len):
-    reply = tokenizer.encode("Paris.").ids + [tokenizer.token_to_id(END_OF_TURN)]
+    reply = encode(tokenizer, "Paris.") + [tokenizer.token_to_id(CHATML.end_of_turn)]
     engine = ScriptedEngine(reply, tokenizer.get_vocab_size(), max_len)
     return Conversation(engine, tokenizer, temperature=0)
 
@@ -49,7 +49,7 @@ def make(tokenizer, max_len):
 def test_first_turn_runs_prompt_then_reply(tokenizer):
     conversation = make(tokenizer, max_len=256)
     text, calls = run(conversation, "What is the capital of France?")
-    prompt = tokenizer.encode(format_prompt([("user", "What is the capital of France?")])).ids
+    prompt = encode(tokenizer, CHATML.format([("user", "What is the capital of France?")]))
     assert text == "Paris."
     assert [p for _, p in calls] == list(range(len(calls)))
     assert [t for t, _ in calls[: len(prompt)]] == prompt
@@ -60,7 +60,7 @@ def test_second_turn_reuses_the_cache(tokenizer):
     conversation = make(tokenizer, max_len=256)
     _, first = run(conversation, "What is the capital of France?")
     _, second = run(conversation, "And of Spain?")
-    prompt = tokenizer.encode(format_prompt(conversation.turns[:-1])).ids
+    prompt = encode(tokenizer, CHATML.format(conversation.turns[:-1]))
     start = second[0][1]
     assert start == len(first)  # nothing already in the cache runs again
     assert [p for _, p in second] == list(range(start, start + len(second)))
@@ -75,6 +75,33 @@ def test_full_context_drops_oldest_turns(tokenizer):
         assert max(p for _, p in calls) < 80
     assert ("user", "What is the capital of France?") not in conversation.turns
     assert conversation.turns[-2] == ("user", "And of Peru?")
+
+
+class BlockEngine(ScriptedEngine):
+    """A ScriptedEngine that also takes the prompt `block` tokens at a time."""
+
+    block = 4
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.runs = []
+
+    def run(self, tokens, start):
+        assert 0 < len(tokens) <= self.block
+        self.runs.append((start, len(tokens)))
+        for offset, token in enumerate(tokens):
+            logits = self.step(token, start + offset)
+        return logits
+
+
+def test_block_engine_gets_the_prompt_in_chunks(tokenizer):
+    reply = encode(tokenizer, "Paris.") + [tokenizer.token_to_id(CHATML.end_of_turn)]
+    conversation = Conversation(BlockEngine(reply, tokenizer.get_vocab_size(), 256), tokenizer, temperature=0)
+    text, calls = run(conversation, "What is the capital of France?")
+    prompt = encode(tokenizer, CHATML.format([("user", "What is the capital of France?")]))
+    assert text == "Paris."
+    assert conversation.engine.runs == [(p, min(4, len(prompt) - p)) for p in range(0, len(prompt), 4)]
+    assert [p for _, p in calls] == list(range(len(calls)))
 
 
 def test_sample_is_greedy_at_zero_temperature():

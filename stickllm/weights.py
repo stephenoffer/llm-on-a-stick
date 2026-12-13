@@ -37,31 +37,34 @@ class LlamaConfig:
     layers: int
     heads: int
     kv_heads: int
+    head_dim: int
     ffn: int
     vocab: int
     eps: float
     rope_theta: float
     tie_embeddings: bool
-
-    @property
-    def head_dim(self):
-        return self.hidden // self.heads
+    rope_scaling: tuple = ()  # Llama 3's ("factor", ...) pairs, sorted; empty for plain RoPE
 
     @classmethod
     def from_json(cls, path):
         c = json.loads(Path(path).read_text())
-        if c.get("rope_scaling"):
-            raise ValueError("rope_scaling is not supported")
+        scaling = c.get("rope_scaling") or {}
+        kind = scaling.get("rope_type", scaling.get("type", "default"))
+        if kind not in ("default", "llama3"):
+            raise ValueError(f"rope_scaling type {kind!r} is not supported")
+        keys = ("factor", "low_freq_factor", "high_freq_factor", "original_max_position_embeddings")
         return cls(
             hidden=c["hidden_size"],
             layers=c["num_hidden_layers"],
             heads=c["num_attention_heads"],
             kv_heads=c["num_key_value_heads"],
+            head_dim=c.get("head_dim") or c["hidden_size"] // c["num_attention_heads"],
             ffn=c["intermediate_size"],
             vocab=c["vocab_size"],
             eps=c["rms_norm_eps"],
             rope_theta=c.get("rope_theta", 10000.0),
             tie_embeddings=c.get("tie_word_embeddings", False),
+            rope_scaling=tuple((k, float(scaling[k])) for k in keys) if kind == "llama3" else (),
         )
 
 
@@ -77,8 +80,45 @@ def load_model(model_dir):
     return config, weights
 
 
-def rope_cos_sin(position, head_dim, theta):
+def linear_weights(config, weights, dtype=np.float16):
+    """The weight [out, in] of every named MatMul in the decode graph, with the
+    RMSNorm gains and the 1/sqrt(head_dim) attention scale folded in, and Q/K/V
+    and gate/up each fused into one matrix."""
+    c, w = config, weights
+    linears = {}
+    for i in range(c.layers):
+        p = f"model.layers.{i}."
+        linears[f"l{i}_qkv"] = np.concatenate([
+            w[p + "self_attn.q_proj.weight"] / np.sqrt(c.head_dim),
+            w[p + "self_attn.k_proj.weight"],
+            w[p + "self_attn.v_proj.weight"],
+        ]) * w[p + "input_layernorm.weight"]
+        linears[f"l{i}_o"] = w[p + "self_attn.o_proj.weight"]
+        linears[f"l{i}_gate_up"] = np.concatenate(
+            [w[p + "mlp.gate_proj.weight"], w[p + "mlp.up_proj.weight"]]
+        ) * w[p + "post_attention_layernorm.weight"]
+        linears[f"l{i}_down"] = w[p + "mlp.down_proj.weight"]
+    linears["lm_head"] = w["lm_head.weight"] * w["model.norm.weight"]
+    return {name: np.ascontiguousarray(m, dtype=dtype) for name, m in linears.items()}
+
+
+def rope_inv_freq(config):
+    """RoPE inverse frequencies, with Llama 3's long-context rescaling if the config has it."""
+    d = config.head_dim
+    inv_freq = 1.0 / config.rope_theta ** (np.arange(0, d, 2, dtype=np.float64) / d)
+    if not config.rope_scaling:
+        return inv_freq
+    s = dict(config.rope_scaling)
+    factor, old_len = s["factor"], s["original_max_position_embeddings"]
+    low, high = s["low_freq_factor"], s["high_freq_factor"]
+    wavelen = 2 * np.pi / inv_freq
+    scaled = np.where(wavelen > old_len / low, inv_freq / factor, inv_freq)
+    smooth = (old_len / wavelen - low) / (high - low)
+    medium = (wavelen >= old_len / high) & (wavelen <= old_len / low)
+    return np.where(medium, (1 - smooth) * scaled / factor + smooth * scaled, scaled)
+
+
+def rope_cos_sin(position, inv_freq):
     """cos/sin rows for one position, in Hugging Face's rotate-half layout."""
-    inv_freq = 1.0 / theta ** (np.arange(0, head_dim, 2, dtype=np.float64) / head_dim)
     angles = np.concatenate([position * inv_freq] * 2)
     return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)

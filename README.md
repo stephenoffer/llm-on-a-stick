@@ -9,6 +9,10 @@ The chat streams tokens with a live telemetry strip: the VPU die temperature (re
 the stick's own sensor), decode speed, per-token latency, context fill, and the bytes
 that cross USB on each step.
 
+It can also run **Llama 3.2 1B Instruct**, the smallest model on the LMArena text
+leaderboard, which is four times too big for the stick's 512 MB: its quantized weights
+stream over USB one layer at a time (see [Bigger models](#bigger-models-streaming-quantized-weights)).
+
 ## What it took
 
 Intel dropped the MYRIAD plugin after OpenVINO 2022.3 and never built it for macOS
@@ -72,6 +76,64 @@ Still to measure: a whole conversation compared position by position
 (`tests/test_stick.py`), and speed at 128-512 slots (`scripts/bench.py`). The stick's
 firmware hung during development and needs a replug before those can run.
 
+## Bigger models: streaming quantized weights
+
+The stick has 512 MB of DRAM, shared by the firmware, working buffers and weights.
+SmolLM2-135M's 270 MB of FP16 weights fit; a model twice that size cannot. Nothing that
+small is on [LMArena's text leaderboard](https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset)
+(2026-11-22 snapshot, 427 models): the smallest ranked model is Llama 3.2 1B Instruct
+(rating 1054.6, rank 400), and the best small one is IBM's Granite 4.2 3B (1292.6,
+rank 264). Llama 3.2 1B's transformer alone is 2 GB in FP16.
+
+Things I tried or checked:
+
+- **int8 constants in the blob don't save memory.** The plugin constant-folds a
+  `Convert` from u8 back to FP16 at compile time (an 8.4 MB FP16 layer and its u8
+  version both compile to 8.4 MB blobs). Marking the `Convert` as not foldable makes
+  the plugin's legacy constant pass fail instead. Keeping weights small on the device
+  would take deeper plugin surgery.
+- **A custom SHAVE kernel** (a fused int4 matrix-vector product) would be fastest, but
+  the plugin's OpenCL compiler for the SHAVE cores (`movi-cltools`) is no longer on
+  Intel's dependency server.
+- **Streaming works with stock ops.** `stickllm/stream.py` compiles *one* transformer
+  layer with its weights as inputs, about 40 KB of blob, and runs it once per layer.
+  Each call uploads that layer's packed weights and KV cache. The SHAVE cores unpack
+  int4 exactly in FP16 (`high = floor(v/16 - 8)`, `low = v - 136 - 16·high`), multiply
+  each group of 32 inputs, scale and sum the groups. The embedding lookup and the vocab
+  projection stay on the host. A call carries a block of up to 8 tokens, so a prompt
+  costs one weight upload per 8 tokens instead of per token.
+
+Two FP16 traps showed up while checking the graph against the float32 reference:
+scaling int8 rows *after* the matmul overflows (the unscaled sums reach 128·Σ|x|), and
+the CPU plugin's default f16 mode accumulates long dot products in FP16 (1.4% error on
+a 1536-wide matmul). The int8 path rebuilds real FP16 weights before multiplying, the
+int4 partial sums are kept below Σ|x| per group, and graph checks on the CPU plugin run
+in f32.
+
+What the formats cost Llama 3.2 1B, measured with `scripts/quant_quality.py`. It
+teacher-forces the float32 model's own answers to 4 chats (192 scored positions):
+
+| weights | bits/weight | MB uploaded per pass | top-1 agreement | logit cosine | KL |
+|---|---|---|---|---|---|
+| int8, per channel | 8.0 | 974 | 98.4% | 0.9988 | 0.0019 |
+| int4, groups of 32 | 4.5 | 547 | 89.1% | 0.9400 | 0.153 |
+| int4, groups of 128 | 4.1 | 502 | 88.5% | 0.8914 | 0.211 |
+
+Checked so far without the stick (it hung, see Troubleshooting):
+
+- The layer graph compiles for the Myriad X in both formats, at 1 and 8 tokens per block.
+  `patches/0002-myriad-compile-only.patch` adds `MYRIAD_COMPILE_ONLY=1`, which compiles
+  and exports a blob without opening a device.
+- The same engine code on OpenVINO 2026.5's CPU plugin matches the float32 reference with
+  the same dequantized weights at cosine 0.99999 per position, with the same top token
+  every time, in both formats (`tests/test_stream.py`).
+- Driven through the chat loop there, int4 Llama 3.2 1B answers "What is the capital of
+  France?" with "The capital of France is Paris."
+
+Not measured yet: speed on the stick. Each token moves 547 MB (int4) over USB, so USB
+throughput will set the pace; `scripts/probe_device.py` measures it, along with the
+cost of unpacking on the SHAVE cores and how much resident memory is free.
+
 ## Quick start
 
 You need an NCS2, Homebrew, and [uv](https://docs.astral.sh/uv/).
@@ -91,21 +153,28 @@ seconds, most of them spent loading 270 MB of weights over USB.
 stickllm --prompt "Write a haiku about USB sticks"   # one answer, then exit
 stickllm --cpu                                       # same chat on the float32 numpy reference
 stickllm --save-svg docs/demo.svg                    # record the session as an SVG
+stickllm --model llama3.2-1b                         # Llama 3.2 1B, int4 weights streamed per layer
+stickllm --model llama3.2-1b --weights int8          # twice the USB traffic, near-lossless
 ```
 
 ## Layout
 
 | path | what it does |
 |---|---|
-| `stickllm/weights.py` | safetensors reader with bf16 → fp32 by hand (no torch), config, RoPE tables |
-| `stickllm/cpu.py` | float32 numpy decode step: the reference, and `--cpu` |
+| `stickllm/weights.py` | safetensors reader with bf16 → fp32 by hand (no torch), config, weight folding, RoPE (incl. Llama 3 scaling) |
+| `stickllm/cpu.py` | float32 numpy decode step on the folded weights: the reference, and `--cpu` |
 | `stickllm/graph.py` | the FP16 static decode graph for the Myriad X |
+| `stickllm/quant.py` | int8/int4 quantization with a clipping search, exact int4 packing |
+| `stickllm/stream.py` | the streamed engine: one layer graph, weights as inputs, blocks of tokens |
 | `stickllm/calibrate.py` | the plugin's weight-shift formula and the overflow check |
 | `stickllm/stick.py` | compiles or loads the blob, owns the KV cache, runs a step |
-| `stickllm/chat.py` | ChatML, sampling, multi-turn cache reuse |
+| `stickllm/chat.py` | chat templates (ChatML, Llama 3), sampling, multi-turn cache reuse |
 | `stickllm/__main__.py` | the terminal demo |
 | `scripts/build_openvino.sh` | clone, patch and build OpenVINO 2022.3.2 with MYRIAD |
-| `patches/` | the force-reset fix |
+| `scripts/quant_quality.py` | what each weight format costs a model, on the CPU |
+| `scripts/probe_device.py` | USB bandwidth, SHAVE unpack cost and free memory on the stick |
+| `scripts/bench.py` | decode and prompt speed, resident or streamed |
+| `patches/` | the force-reset fix, and compile-only mode |
 
 ## Tests
 
@@ -116,7 +185,12 @@ stickllm --save-svg docs/demo.svg                    # record the session as an 
 - `test_cpu_reference.py`: the numpy reference matches Hugging Face transformers on
   every logit (atol 2e-3).
 - `test_calibrate.py`: the shift formula matches `weights_analysis.cpp`.
-- `test_chat.py`: cache reuse between turns and dropping old turns when the context fills.
+- `test_chat.py`: cache reuse between turns, dropping old turns when the context fills,
+  and feeding prompts to block engines in chunks.
+- `test_templates.py`: each chat template renders exactly like the model's own Jinja one.
+- `test_quant.py`: int4 packing round-trips through the device's FP16 arithmetic.
+- `test_stream.py`: the streamed engine tracks the reference on any OpenVINO device
+  present (the stick, or a recent OpenVINO's CPU plugin).
 - `test_stick.py`: on the stick, logits track the reference at every position (skipped
   without a stick).
 

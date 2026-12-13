@@ -6,12 +6,11 @@ import time
 from pathlib import Path
 
 import numpy as np
-import openvino.runtime as ov
 from tokenizers import Tokenizer
 
-from . import calibrate, cpu, graph
-from .graph import F16, MASK_VALUE, build_decode_graph, linear_weights
-from .weights import load_model, rope_cos_sin
+from . import calibrate, cpu, graph, weights as weights_module
+from .graph import F16, MASK_VALUE, build_decode_graph, export_blob, ov
+from .weights import linear_weights, load_model, rope_cos_sin, rope_inv_freq
 
 BLOB_DIR = Path(__file__).resolve().parent.parent / "blobs"
 # Recover a stick left booted by a process that died without closing it. Needs
@@ -22,7 +21,7 @@ RESET = {"MYRIAD_ENABLE_FORCE_RESET": "YES"}
 def _blob_path(model_dir, config, max_len):
     """Compiled blobs are keyed on the code that shapes them, the model and the cache size."""
     key = hashlib.sha256()
-    for module in (graph, calibrate, cpu):
+    for module in (graph, calibrate, cpu, weights_module):
         key.update(Path(module.__file__).read_bytes())
     key.update(repr((config, max_len)).encode())
     for shard in sorted(Path(model_dir).glob("*.safetensors")):
@@ -62,7 +61,7 @@ class StickLlama:
             options = dict(RESET, MYRIAD_HW_BLACK_LIST=",".join(off_hw)) if off_hw else RESET
             compiled = self.core.compile_model(build_decode_graph(c, linears, max_len), device, options)
             blob.parent.mkdir(exist_ok=True)
-            blob.write_bytes(compiled.export_model())
+            blob.write_bytes(export_blob(compiled))
             decided = {"shave_matmuls": off_hw, "matmuls": len(linears)}
             notes.write_text(json.dumps(decided))
         self.shave_matmuls, self.total_matmuls = decided["shave_matmuls"], decided["matmuls"]
@@ -87,7 +86,8 @@ class StickLlama:
             self.request.set_tensor(name, ov.Tensor(array, shared_memory=True))
         output_bytes = (c.vocab + 2 * c.layers * c.kv_heads * c.head_dim) * np.dtype(F16).itemsize
         self.usb_bytes_per_step = sum(a.nbytes for a in bind.values()) + output_bytes
-        self._rope = [rope_cos_sin(p, c.head_dim, c.rope_theta) for p in range(max_len)]
+        inv_freq = rope_inv_freq(c)
+        self._rope = [rope_cos_sin(p, inv_freq) for p in range(max_len)]
 
     def step(self, token, position):
         """Run one token at `position` and return float32 logits over the vocab."""

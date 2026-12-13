@@ -24,11 +24,22 @@ the device runs MatMul, MVN, Softmax, Sigmoid and a few reshapes, nothing else.
 """
 
 import numpy as np
-import openvino.runtime as ov
-from openvino.runtime import opset8 as op
+
+try:  # OpenVINO 2022.3, the last release with the Myriad plugin
+    import openvino.runtime as ov
+    from openvino.runtime import opset8 as op
+except ImportError:  # 2025+, used to check graphs on the CPU plugin
+    import openvino as ov
+    from openvino import opset8 as op
 
 F16 = np.float16
 MASK_VALUE = -30000.0  # additive mask; finite so FP16 softmax never sees inf - inf
+
+
+def export_blob(compiled):
+    """A compiled model's blob as bytes (OpenVINO 2025+ returns a BytesIO)."""
+    blob = compiled.export_model()
+    return blob.getvalue() if hasattr(blob, "getvalue") else blob
 
 
 def _i64(*values):
@@ -46,13 +57,13 @@ def _linear(x, linears, name):
     return node
 
 
-def _rms_norm(x, hidden, eps):
-    """x / sqrt(mean(x^2) + eps) for x of shape [1, hidden], without the gain."""
-    both = op.reshape(op.concat([x, op.negative(x)], 1), _i64(1, 1, 2 * hidden), False)
+def _rms_norm(x, hidden, eps, rows=1):
+    """x / sqrt(mean(x^2) + eps) for each row of x [rows, hidden], without the gain."""
+    both = op.reshape(op.concat([x, op.negative(x)], 1), _i64(1, rows, 2 * hidden), False)
     normed = op.mvn(both, _i64(2), True, eps, "inside_sqrt")
-    normed = op.reshape(normed, _i64(2, hidden), False)
-    first = op.strided_slice(normed, _i64(0, 0), _i64(1, hidden), _i64(1, 1), [0, 0], [0, 0])
-    return op.reshape(first, _i64(1, hidden), False)
+    normed = op.reshape(normed, _i64(rows, 2, hidden), False)
+    first = op.strided_slice(normed, _i64(0, 0, 0), _i64(rows, 1, hidden), _i64(1, 1, 1), [0, 0, 0], [0, 0, 0])
+    return op.reshape(first, _i64(rows, hidden), False)
 
 
 def _rotate_half_matrix(head_dim):
@@ -64,31 +75,10 @@ def _rotate_half_matrix(head_dim):
     return r
 
 
-def linear_weights(config, weights):
-    """The FP16 weight [out, in] of every named MatMul in the graph, with the
-    RMSNorm gains and the 1/sqrt(head_dim) attention scale folded in."""
-    c, w = config, weights
-    linears = {}
-    for i in range(c.layers):
-        p = f"model.layers.{i}."
-        linears[f"l{i}_qkv"] = np.concatenate([
-            w[p + "self_attn.q_proj.weight"] / np.sqrt(c.head_dim),
-            w[p + "self_attn.k_proj.weight"],
-            w[p + "self_attn.v_proj.weight"],
-        ]) * w[p + "input_layernorm.weight"]
-        linears[f"l{i}_o"] = w[p + "self_attn.o_proj.weight"]
-        linears[f"l{i}_gate_up"] = np.concatenate(
-            [w[p + "mlp.gate_proj.weight"], w[p + "mlp.up_proj.weight"]]
-        ) * w[p + "post_attention_layernorm.weight"]
-        linears[f"l{i}_down"] = w[p + "mlp.down_proj.weight"]
-    linears["lm_head"] = w["lm_head.weight"] * w["model.norm.weight"]
-    return {name: np.ascontiguousarray(m, dtype=F16) for name, m in linears.items()}
-
-
 def build_decode_graph(config, linears, max_len):
     """Return an ov.Model for one decode step over a cache of `max_len` slots.
 
-    `linears` is linear_weights(config, weights).
+    `linears` is weights.linear_weights(config, weights).
     Inputs:  x [1, hidden] token embedding; cos, sin [heads + 2*kv_heads, head_dim]
              (rows for V are 1 and 0); mask [1, 1, max_len + 1] additive, last
              slot is the current token; past_k_i, past_v_i [kv_heads, max_len, head_dim].

@@ -1,0 +1,22 @@
+--- a/src/plugins/intel_myriad/myriad_plugin/myriad_executable_network.cpp	2026-12-13 13:03:33
++++ b/src/plugins/intel_myriad/myriad_plugin/myriad_executable_network.cpp	2026-12-13 13:03:33
+@@ -3,6 +3,7 @@
+ //
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <utility>
+ 
+ #include <ie_metric_helpers.hpp>
+@@ -157,6 +158,11 @@
+                 _constDatas[name] = ie::details::shareWeights(constOp);
+             }
+         }
++        return;
++    }
++    // Offline compilation: stop before touching a device, so the blob can be
++    // exported (Export only needs _graphBlob) on a machine without a stick.
++    if (std::getenv("MYRIAD_COMPILE_ONLY") != nullptr) {
+         return;
+     }
+     openDevice(devicePool);

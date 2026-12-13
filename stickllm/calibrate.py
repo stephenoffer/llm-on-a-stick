@@ -10,7 +10,7 @@ chats it answers itself.
 
 import numpy as np
 
-from .chat import format_prompt
+from .chat import encode, template_for
 from .cpu import CpuLlama
 
 FP16_MAX = 65504.0
@@ -37,9 +37,10 @@ def plugin_weight_shift(weight):
 def output_ranges(config, weights, tokenizer, max_len):
     """Largest |output| of every named matmul over the calibration chats."""
     stats = {}
+    template = template_for(tokenizer)
     for prompt in PROMPTS:
         cpu = CpuLlama(config, weights, max_len)
-        ids = tokenizer.encode(format_prompt([("user", prompt)])).ids
+        ids = encode(tokenizer, template.format([("user", prompt)]))
         for position, token in enumerate(ids):
             logits = cpu.step(token, position, stats)
         for position in range(len(ids), min(len(ids) + NEW_TOKENS, max_len)):
