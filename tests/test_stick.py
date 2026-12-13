@@ -8,9 +8,7 @@ greedy continuation, so a disagreement at one position cannot derail the rest.
 
 import numpy as np
 import pytest
-from tokenizers import Tokenizer
-
-from stickllm.chat import encode, template_for
+from stickllm.chat import encode, load_chat
 from stickllm.cpu import CpuLlama
 from stickllm.graph import ov
 from stickllm.weights import load_model
@@ -38,8 +36,8 @@ def test_stick_tracks_reference(model_dir, device):
 
     stick = StickLlama(model_dir, max_len=CONTEXT, device=device, log=lambda message: None)
     cpu = CpuLlama(*load_model(model_dir), max_len=CONTEXT)
-    tokenizer = Tokenizer.from_file(f"{model_dir}/tokenizer.json")
-    tokens = encode(tokenizer, template_for(tokenizer).format([("user", PROMPT)]))
+    tokenizer, template = load_chat(model_dir)
+    tokens = encode(tokenizer, template.format([("user", PROMPT)]))
     cosines, agree = [], []
     for position in range(len(tokens) + NEW_TOKENS):
         expected = cpu.step(tokens[position], position)

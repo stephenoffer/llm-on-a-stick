@@ -6,506 +6,636 @@
 <title>LLM on a Stick</title>
 <style>
 :root {
-  color-scheme: dark;
-  --bg: #111214;
-  --panel: #18191c;
-  --surface-1: #191919;
-  --border: #2a2c31;
-  --text-primary: #efefef;
-  --text-secondary: #9c9c9c;
-  --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
-  --series-5: #e24d8b; --series-6: #0aac23; --series-7: #9887ef;
-  --neutral: #5a5d66;
-  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
-  --ramp-low: #1757ac; --ramp-high: #84b9f3;
-  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --bg: #08121f;
+  --surface: #0d1a2c;
+  --raised: #13233a;
+  --line: #1d3150;
+  --text: #e8eef7;
+  --muted: #93a6c1;
+  --faint: #62779a;
+  --classic: #0068b5;        /* Intel Classic Blue: actions and selection */
+  --classic-hover: #0a78c8;
+  --energy: #00c7fd;         /* Intel Energy Blue: what is live right now */
+  /* device stages, validated on --surface (dark): fixed order, color follows the stage */
+  --s-shave: #00a6dc;
+  --s-nce: #d88a17;
+  --s-unpack: #e8578f;
+  --s-elt: #8d7cf2;
+  --s-norm: #72a830;
+  --s-host: #5b6e88;
+  --ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --code: "SF Mono", Menlo, ui-monospace, monospace;
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text-primary);
-  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-button, select, input, textarea { font: inherit; color: inherit; }
-header { display: flex; align-items: center; gap: 14px; padding: 10px 18px; border-bottom: 1px solid var(--border); }
-header h1 { font-size: 15px; margin: 0; letter-spacing: .02em; }
-header .sub { color: var(--text-secondary); }
-header .spacer { flex: 1; }
-.chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border: 1px solid var(--border);
-  border-radius: 999px; color: var(--text-secondary); white-space: nowrap; }
-.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--neutral); }
-.dot.on { background: var(--good); }
-.btn { background: #24262b; border: 1px solid var(--border); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
-.btn:hover:not(:disabled) { border-color: #4a4d55; }
-.btn:disabled { opacity: .45; cursor: default; }
-.btn.primary { background: #1b4f8f; border-color: #2a65ad; }
-main { display: grid; grid-template-columns: 300px 1fr 430px; height: calc(100% - 49px); }
-aside, section { overflow: auto; padding: 14px 16px; }
-aside.left { border-right: 1px solid var(--border); }
-aside.right { border-left: 1px solid var(--border); }
-h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--text-secondary); margin: 14px 0 8px; font-weight: 600; }
-h2:first-child { margin-top: 0; }
-.card { border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; margin-bottom: 8px; cursor: pointer; background: var(--panel); }
-.card.selected { border-color: var(--series-1); box-shadow: inset 0 0 0 1px var(--series-1); }
-.card .name { font-weight: 600; }
-.card .meta { color: var(--text-secondary); font-size: 12px; margin-top: 2px; }
-.tag { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 4px; border: 1px solid var(--border); margin-right: 4px; color: var(--text-secondary); }
-label.row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
-label.row select { flex: 1; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; }
-label.row select:disabled { opacity: .4; }
-.radio { display: flex; gap: 8px; align-items: flex-start; margin: 5px 0; cursor: pointer; }
-.note { color: var(--text-secondary); font-size: 12px; }
-#log { font-family: var(--mono); font-size: 11px; color: var(--text-secondary); white-space: pre-wrap; max-height: 220px; overflow: auto;
-  background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
-#log .err, .err { color: #f0a0a0; }
-section.center { display: flex; flex-direction: column; padding: 0; }
-#banner { padding: 12px 18px; border-bottom: 1px solid var(--border); min-height: 58px; }
-#banner .title { font-size: 15px; font-weight: 600; }
-#chat { flex: 1; overflow: auto; padding: 16px 18px; }
-.msg { max-width: 780px; margin: 0 0 14px; }
-.msg .who { font-size: 11px; color: var(--text-secondary); margin-bottom: 2px; text-transform: uppercase; letter-spacing: .06em; }
-.msg .text { white-space: pre-wrap; padding: 9px 12px; border-radius: 8px; background: var(--panel); border: 1px solid var(--border); }
-.msg.user .text { background: #1d2a3a; border-color: #27405c; }
-.msg .stats { font-size: 11px; color: var(--text-secondary); margin-top: 3px; font-family: var(--mono); }
-.cursor::after { content: "▍"; color: var(--series-1); animation: blink 1s steps(2) infinite; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--text); font: 400 13px/1.45 var(--ui); -webkit-font-smoothing: antialiased; }
+button, input { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--energy); outline-offset: 2px; border-radius: 4px; }
+.num { font-variant-numeric: tabular-nums; }
+
+.app { display: grid; grid-template-rows: auto 1fr; height: 100%; }
+
+/* header */
+header { display: flex; align-items: center; gap: 16px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+.title b { display: block; font-size: 16px; font-weight: 600; letter-spacing: -.01em; }
+.title span { color: var(--muted); font-size: 12px; }
+.status { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.status i { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.status.ok i { background: var(--energy); box-shadow: 0 0 0 3px rgba(0,199,253,.15); }
+.status.bad { color: #f0a3a3; }
+.status.bad i { background: #e5484d; }
+
+.btn { appearance: none; border: 1px solid var(--line); background: var(--raised); border-radius: 7px; padding: 6px 12px; cursor: pointer; font-weight: 500; }
+.btn:hover:not(:disabled) { border-color: #2d4a73; }
+.btn:disabled { opacity: .4; cursor: default; }
+.btn.primary { background: var(--classic); border-color: var(--classic); color: #fff; }
+.btn.primary:hover:not(:disabled) { background: var(--classic-hover); border-color: var(--classic-hover); }
+.btn.quiet { background: transparent; }
+
+main { display: grid; grid-template-columns: 320px minmax(0, 1fr) 380px; min-height: 0; }
+.col { display: flex; flex-direction: column; min-height: 0; }
+.side { border-right: 1px solid var(--line); }
+.meters { border-left: 1px solid var(--line); overflow: auto; }
+section.part { padding: 14px 18px; border-bottom: 1px solid var(--line); }
+section.part:last-child { border-bottom: 0; }
+h2 { margin: 0 0 8px; font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+h2 small { color: var(--muted); font-weight: 400; font-size: 12px; }
+
+/* model list */
+.zoo-head { padding: 14px 18px 4px; flex: none; }
+.zoo-head h2 { margin-bottom: 4px; }
+.zoo-key { display: grid; grid-template-columns: 1fr 44px 78px 24px; gap: 10px; color: var(--faint); font-size: 11px; text-align: right; }
+.zoo-key span:first-child { grid-column: 2; }
+.zoo-key span:last-child { text-align: center; }
+.zoo { flex: 1; min-height: 120px; overflow: auto; padding: 0 8px 8px; border-bottom: 1px solid var(--line); }
+.settings-part { flex: none; }
+.family { color: var(--faint); font-size: 11px; font-weight: 600; padding: 10px 10px 3px; }
+.row { display: grid; grid-template-columns: 1fr 44px 78px 24px; gap: 10px; align-items: center; width: 100%; padding: 6px 10px;
+  border: 0; border-radius: 6px; background: none; text-align: left; cursor: pointer; }
+.row:hover { background: var(--raised); }
+.row.selected { background: rgba(0,104,181,.28); box-shadow: inset 2px 0 0 var(--energy); }
+.row .size { color: var(--muted); text-align: right; }
+.arena { display: flex; align-items: center; gap: 6px; justify-content: flex-end; color: var(--muted); }
+.arena i { height: 4px; border-radius: 2px; background: var(--s-shave); }
+.disk { width: 6px; height: 6px; border-radius: 50%; border: 1px solid var(--faint); justify-self: center; }
+.disk.on { background: var(--muted); border-color: var(--muted); }
+.detail { margin: 0 0 6px; padding: 8px 10px 10px 12px; border-radius: 0 0 6px 6px; background: rgba(0,104,181,.12); box-shadow: inset 2px 0 0 var(--energy); }
+.detail p { margin: 0 0 2px; color: var(--muted); font-size: 12px; }
+.detail ul { margin: 5px 0 0; padding-left: 16px; font-size: 12px; }
+.detail li { margin: 1px 0; }
+.detail li::marker { color: var(--energy); }
+.row.selected { border-radius: 6px 6px 0 0; }
+
+/* settings */
+.settings { display: grid; grid-template-columns: 64px 1fr; gap: 8px 10px; align-items: center; }
+.settings .name { color: var(--muted); }
+.seg { display: flex; background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 2px; }
+.seg button { flex: 1; border: 0; background: none; border-radius: 5px; padding: 4px 6px; cursor: pointer; color: var(--muted); white-space: nowrap; }
+.seg button:hover:not(:disabled) { color: var(--text); }
+.seg button[aria-pressed="true"] { background: var(--classic); color: #fff; }
+.seg button:disabled { opacity: .35; cursor: default; }
+.hint { color: var(--muted); font-size: 12px; margin: 10px 0 12px; min-height: 34px; }
+#load { width: 100%; padding: 9px; font-size: 14px; }
+
+/* chat */
+.chat-col { background: var(--surface); }
+.chat-head { display: flex; align-items: center; gap: 12px; padding: 12px 22px; border-bottom: 1px solid var(--line); min-height: 52px; }
+.chat-head b { font-size: 14px; font-weight: 600; }
+.chat-head .mode { color: var(--muted); }
+.chat-head .state { padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; background: var(--raised); color: var(--muted); }
+.chat-head .state.live { background: rgba(0,199,253,.14); color: var(--energy); }
+.ctx { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.ctx .bar { width: 90px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.ctx .bar i { display: block; height: 100%; width: 0; background: var(--energy); }
+#chat { flex: 1; overflow: auto; padding: 20px 22px; font-size: 14.5px; line-height: 1.6; }
+.empty { color: var(--muted); max-width: 52ch; margin-top: 8vh; }
+.empty b { color: var(--text); font-weight: 600; }
+.msg { max-width: 70ch; margin: 0 0 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.user { margin-left: auto; width: fit-content; background: var(--raised); border: 1px solid var(--line); border-radius: 12px 12px 3px 12px; padding: 8px 13px; }
+.msg.bot.writing::after { content: ""; display: inline-block; width: 7px; height: 15px; margin-left: 2px; vertical-align: -2px; background: var(--energy); animation: blink 1s steps(1) infinite; }
+.msg strong { font-weight: 650; color: #fff; }
+.msg .kept { background: rgba(0,199,253,.16); box-shadow: inset 0 -1px 0 var(--energy); border-radius: 2px; }
+.msg .stats { display: block; margin-top: 6px; color: var(--faint); font-size: 12px; }
+.msg .stats.err { color: #f0a3a3; }
 @keyframes blink { 50% { opacity: 0; } }
-#composer { border-top: 1px solid var(--border); padding: 10px 18px 14px; }
-#composer textarea { width: 100%; height: 64px; resize: none; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
-#composer .controls { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
-#composer input[type=number] { width: 64px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 3px 6px; }
-.tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-.tile { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
-.tile .k { font-size: 11px; color: var(--text-secondary); }
-.tile .v { font: 600 19px/1.2 var(--mono); margin-top: 2px; }
-.tile .u { font-size: 11px; color: var(--text-secondary); font-family: var(--mono); }
-.chart { position: relative; background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px 4px; margin-bottom: 8px; }
-.chart .label { font-size: 11px; color: var(--text-secondary); display: flex; justify-content: space-between; }
-.chart canvas { display: block; width: 100%; height: 92px; }
-.tip { position: absolute; pointer-events: none; background: #0c0d0f; border: 1px solid var(--border); border-radius: 5px; padding: 3px 7px;
-  font: 11px var(--mono); white-space: nowrap; display: none; z-index: 2; }
-#stagebar { display: flex; gap: 2px; height: 16px; border-radius: 4px; overflow: hidden; background: var(--surface-1); margin: 4px 0 6px; }
-#stagebar div { height: 100%; min-width: 2px; }
-#stagelegend { display: grid; grid-template-columns: 12px 1fr auto auto; gap: 3px 8px; font-size: 12px; align-items: center; }
-#stagelegend .sw { width: 10px; height: 10px; border-radius: 3px; }
-#stagelegend .num { font-family: var(--mono); color: var(--text-secondary); text-align: right; }
-#layers { display: grid; grid-template-columns: repeat(10, 1fr); gap: 3px; margin: 6px 0; }
-#layers div { height: 16px; border-radius: 3px; background: #23252a; outline: 1px solid transparent; }
-#layers div.active { outline: 2px solid var(--text-primary); }
-.panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; margin-bottom: 8px; }
-.kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: 12px; }
-.kv .k { color: var(--text-secondary); }
-.kv .v { font-family: var(--mono); }
+.legend { display: flex; gap: 6px; align-items: center; padding: 0 22px 8px; color: var(--muted); font-size: 12px; }
+.legend[hidden] { display: none; }
+.legend i { width: 18px; height: 10px; background: rgba(0,199,253,.16); box-shadow: inset 0 -1px 0 var(--energy); border-radius: 2px; }
+form.composer { display: flex; gap: 10px; align-items: center; margin: 0 22px 14px; padding: 6px 6px 6px 14px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
+form.composer:focus-within { border-color: #2d4a73; }
+form.composer input[type=text] { flex: 1; min-width: 0; border: 0; background: none; font-size: 14.5px; padding: 6px 0; }
+form.composer input[type=text]:focus { outline: none; }
+form.composer input[type=text]::placeholder { color: var(--faint); }
+.dial { display: flex; flex-direction: column; color: var(--muted); font-size: 11px; width: 86px; }
+.dial input { width: 100%; accent-color: var(--classic); margin: 1px 0 0; }
+
+/* layer strip */
+.layers { padding: 12px 22px 16px; border-top: 1px solid var(--line); }
+.layers[hidden] { display: none; }
+.strip { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; align-items: end; height: 46px; }
+.strip .l { height: 100%; display: flex; flex-direction: column; justify-content: flex-end; background: var(--raised); border-radius: 2px; overflow: hidden; }
+.strip .l i { display: block; background: var(--s-shave); opacity: .55; height: 0; }
+.strip .l.on { background: rgba(0,199,253,.22); }
+.strip .l.on i { background: var(--energy); opacity: 1; }
+.routes { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 2px 8px; align-items: center; font-size: 11px; color: var(--muted); }
+.routes .cells { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; }
+.routes .cells i { height: 9px; border-radius: 1px; }
+.axis { display: flex; justify-content: space-between; color: var(--faint); font-size: 11px; margin-top: 4px; }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin: 0 5px 0 12px; }
+
+/* readouts */
+.readouts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 18px; }
+.readout b { display: block; font-size: 26px; font-weight: 600; letter-spacing: -.02em; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.readout span { color: var(--muted); font-size: 12px; }
+.readout small { display: block; color: var(--faint); font-size: 11px; }
+#scope { display: block; width: 100%; height: 120px; }
+.stagebar { display: flex; gap: 2px; height: 10px; margin: 2px 0 10px; }
+.stagebar i { display: block; border-radius: 2px; min-width: 2px; }
+.stages { display: grid; grid-template-columns: 10px 1fr auto 38px; gap: 3px 8px; align-items: center; font-size: 12px; }
+.stages .sw { width: 10px; height: 10px; border-radius: 2px; }
+.stages .v { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+.stages .note { grid-column: 1 / -1; color: var(--faint); }
+.guesses { display: flex; flex-wrap: wrap; gap: 4px; min-height: 24px; margin-bottom: 10px; }
+.tile { font: 12px var(--code); padding: 2px 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--faint); white-space: pre; }
+.tile.kept { border-color: var(--energy); color: var(--text); background: rgba(0,199,253,.12); }
+.tile.miss { color: var(--muted); text-decoration: line-through; }
+.kv { display: grid; grid-template-columns: 1fr auto; gap: 3px 12px; font-size: 12px; }
+.kv span:nth-child(odd) { color: var(--muted); }
+.kv span:nth-child(even) { text-align: right; font-variant-numeric: tabular-nums; }
+
+.note { margin: 0 0 10px; color: var(--faint); font-size: 12px; }
+.note.err { color: #f0a3a3; }
+.tip { position: fixed; z-index: 5; pointer-events: none; display: none; background: var(--raised); border: 1px solid #2d4a73; border-radius: 6px;
+  padding: 7px 9px; font-size: 12px; white-space: pre; font-variant-numeric: tabular-nums; box-shadow: 0 6px 20px rgba(0,0,0,.4); }
+
+@media (max-width: 1240px) {
+  main { grid-template-columns: 300px minmax(0, 1fr); }
+  .meters { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--line); }
+}
+@media (max-width: 820px) {
+  .app { height: auto; }
+  main { grid-template-columns: 1fr; }
+  .side { border-right: 0; }
+  #chat { min-height: 360px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .msg.bot.writing::after { animation: none; }
+}
 </style>
 </head>
 <body>
-<header>
-  <h1>LLM on a Stick</h1>
-  <span class="sub">Intel Neural Compute Stick 2 · Movidius Myriad X VPU · 512 MB</span>
-  <span class="spacer"></span>
-  <span class="chip" id="stickchip"><span class="dot" id="stickdot"></span><span id="sticktext">looking for the stick…</span></span>
-  <span class="chip" id="tempchip">VPU — °C</span>
-  <button class="btn" id="rescan" title="Look for the stick again, e.g. after plugging it in">Rescan</button>
-  <button class="btn" id="quit" title="Stop the demo after the pass in flight">Quit</button>
-</header>
-<main>
-  <aside class="left">
-    <h2>Model</h2>
-    <div id="models"></div>
-    <h2>Run on</h2>
-    <div id="devices"></div>
-    <div class="note" id="devicenote"></div>
-    <h2>Options</h2>
-    <label class="row">Weights <select id="weights"><option value="int4">int4, groups of 32</option><option value="int8">int8, per channel</option></select></label>
-    <label class="row">Context <select id="context"></select></label>
-    <label class="row">Prompt tokens per pass <select id="block"></select></label>
-    <div class="note" id="optnote"></div>
-    <p><button class="btn primary" id="load">Load</button></p>
-    <h2>Log</h2>
-    <div id="log"></div>
-  </aside>
+<div class="app">
+  <header>
+    <div class="title"><b>LLM on a Stick</b><span>Small language models on an Intel Neural Compute Stick 2</span></div>
+    <div class="status" id="status" role="status"><i></i><span>Connecting</span></div>
+    <button class="btn" id="rescan" title="Look for the stick again after plugging it in">Rescan</button>
+    <button class="btn quiet" id="quit" title="Finish the pass in flight, release the stick and stop the server">Quit</button>
+  </header>
 
-  <section class="center">
-    <div id="banner"><div class="title">No model loaded</div><div class="note">Pick a model and a device, then Load.</div></div>
-    <div id="chat"></div>
-    <div id="composer">
-      <textarea id="input" placeholder="Ask something… (Enter sends, Shift+Enter for a new line)"></textarea>
-      <div class="controls">
-        <button class="btn primary" id="send">Send</button>
-        <button class="btn" id="stop">Stop</button>
-        <button class="btn" id="reset">New chat</button>
-        <span class="spacer" style="flex:1"></span>
-        <label class="note">temperature <input type="number" id="temperature" value="0.3" min="0" max="2" step="0.1"></label>
-        <label class="note">max tokens <input type="number" id="maxnew" value="200" min="1" max="1024" step="10"></label>
+  <main>
+    <div class="col side">
+      <div class="zoo-head"><h2>Models <small id="zoo-note"></small></h2>
+        <div class="zoo-key"><span>size</span><span>Arena</span><span title="weights downloaded">disk</span></div></div>
+      <div class="zoo" id="zoo" role="listbox" aria-label="Models"></div>
+      <section class="part settings-part">
+        <div class="settings" role="group" aria-label="How to run it">
+          <span class="name">Run on</span><div class="seg" id="sw-device"></div>
+          <span class="name">Weights</span><div class="seg" id="sw-weights"></div>
+          <span class="name">Context</span><div class="seg" id="sw-context"></div>
+          <span class="name">Block</span><div class="seg" id="sw-block"></div>
+          <span class="name">Guesses</span><div class="seg" id="sw-drafter"></div>
+        </div>
+        <p class="hint" id="hint"></p>
+        <button class="btn primary" id="load">Load</button>
+      </section>
+    </div>
+
+    <div class="col chat-col">
+      <div class="chat-head" id="chat-head"><b>No model loaded</b></div>
+      <div id="chat" aria-live="polite">
+        <p class="empty">Choose a model and press <b>Load</b>. Each reply then shows, on the right, how long every pass
+          takes and where the stick spends that time; below, each layer lights up as its weights stream through.</p>
+      </div>
+      <div class="legend" id="legend" hidden><i></i>guessed ahead, then confirmed by the model in the same pass</div>
+      <form class="composer" id="composer" autocomplete="off">
+        <input type="text" id="text" placeholder="Message the model" aria-label="Message" maxlength="4000">
+        <label class="dial">Temperature <output id="temp-out" class="num">0.3</output><input type="range" id="temp" min="0" max="1.5" step="0.1" value="0.3"></label>
+        <label class="dial">Max tokens <output id="max-out" class="num">200</output><input type="range" id="max" min="16" max="512" step="16" value="200"></label>
+        <button class="btn" id="clear" type="button" title="Start a new conversation">Clear</button>
+        <button class="btn" id="stop" type="button">Stop</button>
+        <button class="btn primary" id="send" type="submit">Send</button>
+      </form>
+      <div class="layers" id="layers" hidden>
+        <h2 id="layers-title"></h2>
+        <div id="layers-body"></div>
       </div>
     </div>
-  </section>
 
-  <aside class="right">
-    <h2>Speed</h2>
-    <div class="tiles">
-      <div class="tile"><div class="k">decode</div><div class="v" id="t-decode">—</div><div class="u">tokens/s</div></div>
-      <div class="tile"><div class="k">latency</div><div class="v" id="t-latency">—</div><div class="u">ms/token</div></div>
-      <div class="tile"><div class="k">prompt</div><div class="v" id="t-prompt">—</div><div class="u">tokens/s</div></div>
+    <div class="col meters">
+      <section class="part">
+        <div class="readouts">
+          <div class="readout"><b id="r-rate">–</b><span>tokens per second</span><small id="c-rate">decoding, this reply</small></div>
+          <div class="readout"><b id="r-pass">–</b><span>seconds per pass</span><small id="c-pass">last pass</small></div>
+          <div class="readout"><b id="r-tpp">–</b><span>tokens per pass</span><small id="c-tpp">more with guesses on</small></div>
+          <div class="readout"><b id="r-temp">–</b><span>die temperature</span><small id="c-temp">Myriad X, °C</small></div>
+        </div>
+      </section>
+      <section class="part">
+        <h2>Passes <small id="scope-note">newest on the right</small></h2>
+        <canvas id="scope" aria-label="Seconds per pass, split by where the time went"></canvas>
+      </section>
+      <section class="part">
+        <h2>Last pass <small id="stage-total" class="num"></small></h2>
+        <div class="stagebar" id="stagebar"></div>
+        <div class="stages" id="stages"><span class="note">Runs on the stick report their device stages here.</span></div>
+      </section>
+      <section class="part">
+        <h2>Speculative decoding <small id="spec-name">off</small></h2>
+        <div class="guesses" id="guesses"></div>
+        <div class="kv" id="spec-kv"></div>
+      </section>
+      <section class="part">
+        <h2>Data and memory</h2>
+        <div class="kv" id="host-kv"></div>
+      </section>
     </div>
-    <h2>Hardware</h2>
-    <div class="tiles">
-      <div class="tile"><div class="k" id="k-busy">VPU busy</div><div class="v" id="t-busy">—</div><div class="u">of each pass</div></div>
-      <div class="tile"><div class="k" id="k-usb">USB payload</div><div class="v" id="t-usb">—</div><div class="u">MB/s</div></div>
-      <div class="tile"><div class="k">VPU die</div><div class="v" id="t-temp">—</div><div class="u">°C</div></div>
-      <div class="tile"><div class="k">host CPU</div><div class="v" id="t-cpu">—</div><div class="u">% of all cores</div></div>
-      <div class="tile"><div class="k">host memory</div><div class="v" id="t-mem">—</div><div class="u">GB peak</div></div>
-      <div class="tile"><div class="k">context</div><div class="v" id="t-ctx">—</div><div class="u" id="t-ctx-u">tokens</div></div>
-    </div>
-    <h2>Latency per token</h2>
-    <div class="chart"><div class="label"><span>ms per decoded token</span><span id="lat-last"></span></div><canvas id="c-latency"></canvas><div class="tip"></div></div>
-    <h2>Where each pass goes</h2>
-    <div class="panel">
-      <div id="stagebar"></div>
-      <div id="stagelegend"><span class="note" style="grid-column: 1 / -1">Timings appear after the first pass on an OpenVINO device.</span></div>
-    </div>
-    <h2>Layer pipeline</h2>
-    <div class="panel">
-      <div class="note" id="layernote">Streamed models run one layer graph per layer; each cell lights up as its layer finishes.</div>
-      <div id="layers"></div>
-    </div>
-    <h2>VPU temperature</h2>
-    <div class="chart"><div class="label"><span>°C, read from the stick's sensor</span><span id="temp-last"></span></div><canvas id="c-temp"></canvas><div class="tip"></div></div>
-    <h2 id="h-usb">USB payload rate</h2>
-    <div class="chart"><div class="label"><span>MB moved in and out per second of pass time</span><span id="usb-last"></span></div><canvas id="c-usb"></canvas><div class="tip"></div></div>
-    <h2>On the device</h2>
-    <div class="panel"><div class="kv" id="devinfo"><span class="k">—</span><span class="v"></span></div></div>
-  </aside>
-</main>
+  </main>
+
+</div>
+<div class="tip" id="tip"></div>
 
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-const fmt = (v, digits = 1) => (v === null || v === undefined || !isFinite(v)) ? "—" : v.toFixed(digits);
-const mb = (bytes) => bytes / 1e6;
+const fmt = (x, d = 1) => (x == null || !isFinite(x)) ? "–" : x.toFixed(d);
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-// ---------- small line chart: 2px line, recessive grid, crosshair + tooltip ----------
-class LineChart {
-  constructor(canvas, { color, unit, digits = 1, capacity = 120, xLabel = "#" }) {
-    Object.assign(this, { canvas, color, unit, digits, capacity, xLabel, data: [], hover: null, count: 0 });
-    this.tip = canvas.parentElement.querySelector(".tip");
-    canvas.addEventListener("mousemove", (e) => { this.hover = e.offsetX; this.draw(); });
-    canvas.addEventListener("mouseleave", () => { this.hover = null; this.draw(); });
-    new ResizeObserver(() => this.draw()).observe(canvas);
-  }
-  push(value) {
-    this.count += 1;
-    this.data.push([this.count, value]);
-    if (this.data.length > this.capacity) this.data.shift();
-    this.draw();
-  }
-  clear() { this.data = []; this.count = 0; this.draw(); }
-  draw() {
-    const c = this.canvas, dpr = window.devicePixelRatio || 1;
-    const w = c.clientWidth, h = c.clientHeight;
-    if (!w) return;
-    c.width = w * dpr; c.height = h * dpr;
-    const g = c.getContext("2d");
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.clearRect(0, 0, w, h);
-    const left = 36, right = 8, top = 6, bottom = 14;
-    const values = this.data.map((d) => d[1]);
-    let lo = Math.min(...values), hi = Math.max(...values);
-    if (!values.length) { lo = 0; hi = 1; }
-    if (hi - lo < 1e-9) { hi += 1; lo = Math.max(0, lo - 1); }
-    const pad = (hi - lo) * 0.12; lo = Math.max(0, lo - pad); hi += pad;
-    const span = Math.max(this.data.length, 32) - 1;  // grows until it scrolls
-    const x = (i) => left + (i / span) * (w - left - right);
-    const y = (v) => top + (1 - (v - lo) / (hi - lo)) * (h - top - bottom);
-    g.font = "10px " + css("--mono"); g.fillStyle = css("--text-secondary"); g.strokeStyle = "#26282d"; g.lineWidth = 1;
-    for (const v of [lo, (lo + hi) / 2, hi]) {
-      g.beginPath(); g.moveTo(left, y(v) + 0.5); g.lineTo(w - right, y(v) + 0.5); g.stroke();
-      if (this.data.length) g.fillText(fmt(v, this.digits), 2, y(v) + 3);
-    }
-    if (!this.data.length) { g.fillText(this.empty || "no data yet", left + 6, h / 2 + 3); return; }
-    g.strokeStyle = this.color; g.lineWidth = 2; g.lineJoin = "round"; g.beginPath();
-    this.data.forEach(([, v], i) => (i ? g.lineTo(x(i), y(v)) : g.moveTo(x(i), y(v))));
-    g.stroke();
-    const last = this.data.length - 1;
-    g.fillStyle = this.color; g.beginPath(); g.arc(x(last), y(this.data[last][1]), 4, 0, 7); g.fill();
-    if (this.hover === null) { this.tip.style.display = "none"; return; }
-    let best = 0;
-    this.data.forEach((_, i) => { if (Math.abs(x(i) - this.hover) < Math.abs(x(best) - this.hover)) best = i; });
-    const [n, v] = this.data[best];
-    g.strokeStyle = "#6b6e76"; g.lineWidth = 1; g.beginPath(); g.moveTo(x(best) + 0.5, top); g.lineTo(x(best) + 0.5, h - bottom); g.stroke();
-    g.fillStyle = this.color; g.beginPath(); g.arc(x(best), y(v), 4, 0, 7); g.fill();
-    g.strokeStyle = css("--surface-1"); g.lineWidth = 2; g.stroke();
-    this.tip.textContent = `${this.xLabel}${n}: ${fmt(v, this.digits)} ${this.unit}`;
-    this.tip.style.display = "block";
-    this.tip.style.left = Math.min(x(best) + 14, w - 120) + "px";
-    this.tip.style.top = "22px";
-  }
+// Device stages grouped by the hardware doing the work; fixed order, color follows the group.
+const GROUPS = [
+  { key: "shave", name: "matmuls on the SHAVE cores", color: "--s-shave" },
+  { key: "nce", name: "matmuls on the compute engine", color: "--s-nce" },
+  { key: "unpack", name: "unpacking quantized weights", color: "--s-unpack" },
+  { key: "elt", name: "elementwise and reshapes", color: "--s-elt" },
+  { key: "norm", name: "softmax and norms", color: "--s-norm" },
+  { key: "host", name: "USB and host", color: "--s-host" },
+];
+function groupOf(stage) {
+  if (stage.includes("NCE")) return "nce";
+  const s = stage.toLowerCase();
+  if (/gemm|fullyconnected|matmul|conv/.test(s)) return "shave";
+  if (/floor|power|convert/.test(s)) return "unpack";
+  if (/softmax|mvn|normal/.test(s)) return "norm";
+  return "elt";
 }
+function groupTimes(pass) {
+  const t = Object.fromEntries(GROUPS.map((g) => [g.key, 0]));
+  for (const [stage, seconds] of Object.entries(pass.stages || {})) t[groupOf(stage)] += seconds;
+  t.host = Math.max(pass.seconds - (pass.device_seconds || 0), 0);
+  return t;
+}
+const groupName = (g, pass) => g.key === "host" && pass.device_seconds == null ? "host CPU" : g.name;
 
-const charts = {
-  latency: new LineChart($("c-latency"), { color: css("--series-1"), unit: "ms", digits: 0, xLabel: "token " }),
-  temp: Object.assign(new LineChart($("c-temp"), { color: css("--series-2"), unit: "°C", digits: 1, xLabel: "reading " }),
-    { empty: "read from the stick while a model runs on it" }),
-  usb: new LineChart($("c-usb"), { color: css("--series-3"), unit: "MB/s", digits: 0, xLabel: "pass " }),
-};
-
-// ---------- state ----------
-let state = null, selected = null, assistant = null, turnTokens = 0, decodeTimes = [];
-const stageColor = new Map();  // a stage keeps its color for the whole session (color follows the entity)
-const SLOTS = ["--series-1", "--series-3", "--series-4", "--series-5", "--series-6"];
+let state = null, selected = null, connected = false;
+const settings = { device: null, weights: "int4", context: 256, block: 8, drafter: "off" };
+let bot = null, turn = null, passes = [], loadedKey = "", layerTimes = [], temps = [];
 
 async function post(path, body = {}) {
   const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   if (!r.ok) log(`${path}: ${await r.text()}`, true);
 }
-
-function log(text, error = false) {
-  const line = document.createElement("div");
-  line.textContent = text;
-  if (error) line.className = "err";
-  $("log").append(line);
-  $("log").scrollTop = $("log").scrollHeight;
+function log(text, error = false) {  // progress and errors, as quiet lines in the conversation
+  const chat = $("chat"), stick = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
+  chat.querySelector(".empty")?.remove();
+  chat.insertBefore(el("p", "note" + (error ? " err" : ""), text), bot ? bot.root : null);
+  if (stick) chat.scrollTop = chat.scrollHeight;
 }
 
-function renderState(s) {
-  state = s;
+// ---- models and settings ------------------------------------------------------------
+const selectedModel = () => state && state.models.find((m) => m.key === selected);
+const nameOf = (key) => state.models.find((m) => m.key === key).name;
+const params = (p) => p < 0.95 ? `${Math.round(p * 1000)}M` : `${p.toFixed(1)}B`;
+
+function renderZoo() {
+  const zoo = $("zoo"), top = zoo.scrollTop; zoo.replaceChildren();
+  const lo = 1000, hi = 1300;  // the bar's scale, in LMArena points
+  let family = null;
+  for (const m of state.models) {
+    if (m.family !== family) { family = m.family; zoo.append(el("div", "family", family)); }
+    const row = el("button", "row" + (m.key === selected ? " selected" : ""));
+    row.type = "button"; row.setAttribute("role", "option"); row.setAttribute("aria-selected", String(m.key === selected));
+    const arena = el("span", "arena num");
+    if (m.arena) { const bar = el("i"); bar.style.width = `${Math.max(4, 36 * (m.arena.rating - lo) / (hi - lo))}px`; arena.append(bar, m.arena.rating.toFixed(0)); }
+    const disk = el("i", "disk" + (m.downloaded ? " on" : "")); disk.title = m.downloaded ? "on disk" : "downloads when loaded";
+    row.append(el("span", "", m.name), el("span", "size num", params(m.params)), arena, disk);
+    row.onclick = () => { selected = m.key; renderAll(); };
+    zoo.append(row);
+    if (m.key === selected) zoo.append(detail(m));
+  }
+  zoo.scrollTop = top;
+  $("zoo-note").textContent = `LMArena ratings of ${state.arena_snapshot}`;
+}
+
+function detail(m) {
+  const d = el("div", "detail");
+  d.append(el("p", "", m.streamed ? "Streamed: quantized weights cross the USB link a layer at a time, every pass."
+                                   : "Resident: FP16 weights live in the stick's 512 MB."));
+  const facts = [m.downloaded ? `${m.layers} layers, ${m.heads} heads, ${(m.disk_bytes / 1e9).toFixed(1)} GB on disk`
+                              : `About ${(m.params * 2).toFixed(1)} GB to download on first load`,
+                 m.arena ? `LMArena ${m.arena.rating.toFixed(1)}, rank ${m.arena.rank}` : "Not on the LMArena leaderboard"];
+  if (m.draft) facts.push(`Draft model: ${nameOf(m.draft)}`);
+  facts.forEach((f) => d.append(el("p", "", f)));
+  if (m.features) { const ul = el("ul"); m.features.forEach((f) => ul.append(el("li", "", f))); d.append(ul); }
+  return d;
+}
+
+function segment(id, options, current, onPick, enabled = () => true) {
+  const group = $(id); group.replaceChildren();
+  for (const [value, label, title] of options) {
+    const b = el("button", "", label); b.type = "button";
+    b.setAttribute("aria-pressed", String(value === current));
+    b.disabled = !enabled(value); if (title) b.title = title;
+    b.onclick = () => { onPick(value); renderAll(); };
+    group.append(b);
+  }
+}
+
+function renderSettings() {
+  const m = selectedModel(), s = state, ids = s.devices.map((d) => d.id);
+  if (!ids.includes(settings.device)) settings.device = ids[0];
+  const short = { MYRIAD: "Stick", CPU: "CPU plugin", numpy: "Host CPU" };
+  segment("sw-device", s.devices.map((d) => [d.id, short[d.id] || d.id, d.label]), settings.device, (v) => settings.device = v);
+  const streamed = m.streamed && settings.device !== "numpy";
+  segment("sw-weights", [["int4", "int4", "Half the bytes over USB"], ["int8", "int8", "Closer to full precision, twice the upload"]],
+          settings.weights, (v) => settings.weights = v, () => streamed);
+  segment("sw-context", s.contexts.map((c) => [c, String(c)]), settings.context, (v) => settings.context = v);
+  segment("sw-block", s.blocks.map((b) => [b, String(b), "Tokens checked per upload of the weights"]), settings.block,
+          (v) => settings.block = v, () => streamed);
+  if (!m.draft && settings.drafter === "model") settings.drafter = "off";
+  segment("sw-drafter", [["off", "Off"], ["lookup", "From chat", "Guess by copying text already in the conversation"],
+                         ["model", "Draft model", m.draft ? `${nameOf(m.draft)} guesses on the host CPU` : "No smaller sibling"]],
+          settings.drafter, (v) => settings.drafter = v,
+          (v) => v === "off" || (streamed && settings.block > 1 && (v !== "model" || !!m.draft)));
+  $("hint").textContent = !ids.includes("MYRIAD") ? "No stick found. Plug it in, or replug it if it stopped answering, then press Rescan."
+    : settings.device === "numpy" ? "Runs the float32 reference on the Mac, for comparison."
+    : !m.streamed ? "One token per pass: the whole model is compiled onto the stick."
+    : settings.drafter === "off" ? "Every pass uploads all the weights once. A block lets one upload serve several prompt tokens."
+    : "Guessed tokens ride along in the block, so the stick checks them in the time one token takes.";
+}
+
+function renderStatus() {
+  const s = state, stick = s.devices.some((d) => d.id === "MYRIAD"), st = $("status");
+  st.className = "status " + (!connected ? "bad" : stick ? "ok" : "");
+  st.lastChild.textContent = !connected ? "Reconnecting to the demo server" : stick ? "Myriad X connected" : "No stick";
   const busy = s.busy !== "idle";
-  if (!selected) selected = (s.loaded && s.loaded.model) || s.models[0].key;
-  const models = $("models"); models.replaceChildren();
-  for (const m of s.models) {
-    const card = document.createElement("div");
-    card.className = "card" + (m.key === selected ? " selected" : "");
-    const name = document.createElement("div"); name.className = "name"; name.textContent = m.name;
-    const tags = document.createElement("div");
-    const how = document.createElement("span"); how.className = "tag"; how.textContent = m.streamed ? "streamed, quantized" : "resident, FP16";
-    tags.append(how);
-    if (!m.downloaded) { const t = document.createElement("span"); t.className = "tag"; t.textContent = "downloads on load"; tags.append(t); }
-    const meta = document.createElement("div"); meta.className = "meta";
-    const count = m.params < 1e9 ? `${(m.params / 1e6).toFixed(0)}M` : `${(m.params / 1e9).toFixed(2)}B`;
-    const size = m.params ? `${count} params · ${m.layers} layers` : "size known after download";
-    const arena = m.arena ? `LMArena ${m.arena.rating.toFixed(1)} · rank ${m.arena.rank} of 427` : "not on the LMArena leaderboard";
-    meta.textContent = `${size}\n${arena}`; meta.style.whiteSpace = "pre-line";
-    card.append(name, tags, meta);
-    card.onclick = () => { selected = m.key; renderState(state); };
-    models.append(card);
-  }
-  const devs = $("devices"); const current = devs.querySelector("input:checked");
-  const want = current ? current.value : (s.loaded ? s.loaded.device : s.devices[0].id);
-  devs.replaceChildren();
-  for (const d of s.devices) {
-    const row = document.createElement("label"); row.className = "radio";
-    const input = document.createElement("input"); input.type = "radio"; input.name = "device"; input.value = d.id;
-    input.checked = d.id === want || (!s.devices.some((x) => x.id === want) && d === s.devices[0]);
-    const text = document.createElement("span"); text.textContent = d.label;
-    row.append(input, text); devs.append(row);
-  }
-  const hasStick = s.devices.some((d) => d.id === "MYRIAD");
-  $("devicenote").textContent = hasStick ? "" : "No stick found. Plug it in (or replug it if it hung), then press Rescan.";
-  $("stickdot").className = "dot" + (hasStick ? " on" : "");
-  $("sticktext").textContent = s.loaded && s.loaded.device === "MYRIAD" ? s.loaded.device_name : hasStick ? "stick connected" : "no stick";
-  fillSelect($("context"), s.contexts, (s.loaded && s.loaded.context) || 256);
-  fillSelect($("block"), s.blocks, (s.loaded && s.loaded.block) || 8);
-  const model = s.models.find((m) => m.key === selected);
-  $("weights").disabled = $("block").disabled = !model.streamed;
-  $("optnote").textContent = model.streamed
-    ? "int4 uploads about half the bytes of int8; int8 is nearly lossless."
-    : "Resident: FP16 weights compiled into the blob, no streaming.";
   $("load").disabled = busy;
+  $("load").textContent = s.busy === "loading" ? "Loading…" : "Load";
   $("send").disabled = busy || !s.loaded;
   $("stop").disabled = s.busy !== "generating";
-  $("reset").disabled = busy || !s.loaded;
-  $("load").textContent = s.busy === "loading" ? "Loading…" : "Load";
-  renderBanner(s.loaded);
+  $("clear").disabled = busy || !s.loaded;
+  const chip = $("state-chip");
+  if (chip) { chip.textContent = { idle: "Ready", loading: "Loading", generating: "Generating" }[s.busy] || s.busy; chip.className = "state" + (busy ? " live" : ""); }
 }
 
-function fillSelect(select, values, preferred) {
-  const keep = select.value ? Number(select.value) : preferred;
-  select.replaceChildren(...values.map((v) => { const o = document.createElement("option"); o.value = v; o.textContent = v; return o; }));
-  select.value = values.includes(keep) ? keep : preferred;
-}
+function renderAll() { renderZoo(); renderSettings(); renderStatus(); }
 
-let bannerFor;
-function renderBanner(info) {
+function renderLoaded(info) {
   const key = JSON.stringify(info);
-  if (key === bannerFor) return;  // keep the layer cells' colors between state updates
-  bannerFor = key;
-  const b = $("banner"); b.replaceChildren();
-  const title = document.createElement("div"); title.className = "title";
-  const note = document.createElement("div"); note.className = "note";
-  const kv = $("devinfo"); kv.replaceChildren();
-  const row = (k, v) => { const a = document.createElement("span"); a.className = "k"; a.textContent = k;
-    const c = document.createElement("span"); c.className = "v"; c.textContent = v; kv.append(a, c); };
-  if (!info) { title.textContent = "No model loaded"; note.textContent = "Pick a model and a device, then Load."; b.append(title, note); row("—", ""); return; }
-  title.textContent = `${info.name} on the ${info.device_label}`;
-  const onStick = info.device === "MYRIAD";
-  $("k-busy").textContent = onStick ? "VPU busy" : "device busy";
-  $("k-usb").textContent = onStick ? "USB payload" : "data in/out";
-  $("h-usb").textContent = onStick ? "USB payload rate" : "Data in/out rate";
+  if (key === loadedKey) return;
+  loadedKey = key;
+  const head = $("chat-head"); head.replaceChildren();
+  if (!info) { head.append(el("b", "", "No model loaded")); buildLayers(null); renderStatus(); return; }
+  const mode = info.kind === "streamed" ? `${info.weights}, streamed, block of ${info.block}`
+             : info.kind === "resident" ? "FP16, resident on the stick" : "float32 on the host CPU";
+  head.append(el("b", "", info.name), el("span", "mode", mode), el("span", "state", ""));
+  head.lastChild.id = "state-chip";
+  const ctx = el("span", "ctx"), bar = el("span", "bar"); bar.append(el("i")); bar.id = "ctx-bar";
+  const text = el("span", "num", `0 / ${info.context}`); text.id = "ctx-text";
+  ctx.append("context", bar, text); head.append(ctx);
+  $("spec-name").textContent = info.drafter || "off";
+  buildLayers(info);
+  renderStatus();
+}
+
+// ---- layers: streamed models light each layer as it runs; resident ones show where each matmul runs
+function buildLayers(info) {
+  layerTimes = [];
+  const box = $("layers"), body = $("layers-body"); body.replaceChildren();
+  box.hidden = !info || info.kind === "reference";
+  if (box.hidden) return;
   if (info.kind === "streamed") {
-    note.textContent = `${info.layers} layers through one compiled layer graph · ${info.weights} weights · ${fmt(mb(info.weight_bytes), 0)} MB uploaded per pass · up to ${info.block} prompt tokens per pass`;
-    row("weights", `${info.weights}, streamed`);
-    row("per pass", `${fmt(mb(info.usb_bytes), 0)} MB ${onStick ? "over USB" : "in and out"}`);
-  } else if (info.kind === "resident") {
-    const split = `${info.total_matmuls - info.shave_matmuls.length} matmuls on the neural compute engine, ${info.shave_matmuls.length} on SHAVE cores`;
-    note.textContent = `${info.layers} layers in one FP16 graph · ${fmt(mb(info.weight_bytes), 0)} MB of weights ` +
-      (onStick ? `resident on the stick · ${split}` : "compiled into the graph");
-    row("weights", `${fmt(mb(info.weight_bytes), 0)} MB FP16, resident`);
-    row("per token", `${fmt(mb(info.usb_bytes), 1)} MB ${onStick ? "over USB" : "in and out"}`);
-    if (onStick) row("SHAVE matmuls", info.shave_matmuls.join(", ") || "none");
+    $("layers-title").replaceChildren("Layers", el("small", "", `${info.layers}, each streamed and run in turn; height is its time`));
+    const strip = el("div", "strip"); strip.id = "strip";
+    for (let i = 0; i < info.layers; i++) { const l = el("div", "l"); l.append(el("i")); l.dataset.tip = `layer ${i}`; strip.append(l); }
+    const axis = el("div", "axis"); axis.append(el("span", "", "layer 0"), el("span", "", `layer ${info.layers - 1}`));
+    body.append(strip, axis);
   } else {
-    note.textContent = "float32 numpy on the host CPU: the reference the stick is checked against";
-    row("device", "none: host CPU only");
+    $("layers-title").replaceChildren("Where each matmul runs", el("small", "", `${info.layers} layers in one graph`));
+    const grid = el("div", "routes"), map = info.matmuls;
+    map.columns.forEach((name, j) => {
+      const cells = el("div", "cells");
+      map.rows.forEach((row, i) => {
+        const c = el("i"); c.style.background = css(row[j] === "NCE" ? "--s-nce" : "--s-shave");
+        c.dataset.tip = `layer ${i} ${name}: ${row[j] === "NCE" ? "neural compute engine" : "SHAVE cores, for precision"}`;
+        cells.append(c);
+      });
+      grid.append(el("span", "", name.replace("_", "/")), cells);
+    });
+    const key = el("div", "axis");
+    const a = el("span"); a.append(el("i", "swatch"), "compute engine"); a.firstChild.style.background = css("--s-nce");
+    const b = el("span"); b.append(el("i", "swatch"), "SHAVE cores"); b.firstChild.style.background = css("--s-shave");
+    key.append(el("span", "", "layer 0"), a, b, el("span", "", `layer ${info.layers - 1}`));
+    body.append(grid, key);
   }
-  if (info.device_name) row("device", info.device_name);
-  if (info.load_seconds !== undefined) row("ready in", `${fmt(info.load_seconds, 1)} s`);
-  row("context", `${info.context} tokens`);
-  b.append(title, note);
-  const cells = $("layers"); cells.replaceChildren();
-  const cellCount = info.kind === "streamed" ? info.layers : 0;
-  for (let i = 0; i < cellCount; i++) { const c = document.createElement("div"); c.title = `layer ${i + 1}`; cells.append(c); }
-  $("layernote").textContent = info.kind === "streamed"
-    ? "Each cell is one call of the layer graph; brighter = slower. The outlined cell is running."
-    : info.kind === "resident" ? "All layers run inside one graph per token, so there is no per-layer timing here."
-    : "The reference runs on the host; nothing to show per layer.";
+}
+let litTimer;
+function onLayer(index, seconds) {
+  const strip = $("strip"); if (!strip) return;
+  layerTimes[index] = seconds;
+  const max = Math.max(...layerTimes.filter(Boolean));
+  [...strip.children].forEach((l, i) => {
+    l.classList.toggle("on", i === index);
+    if (layerTimes[i]) { l.firstChild.style.height = `${100 * layerTimes[i] / max}%`; l.dataset.tip = `layer ${i}: ${(layerTimes[i] * 1000).toFixed(0)} ms`; }
+  });
+  clearTimeout(litTimer);
+  litTimer = setTimeout(() => strip.querySelector(".on")?.classList.remove("on"), reduceMotion ? 0 : 400);
 }
 
-// ---------- chat ----------
-function bubble(who, text) {
-  const m = document.createElement("div"); m.className = "msg " + who;
-  const w = document.createElement("div"); w.className = "who"; w.textContent = who === "user" ? "you" : state && state.loaded ? state.loaded.name : "model";
-  const t = document.createElement("div"); t.className = "text"; t.textContent = text;
-  const s = document.createElement("div"); s.className = "stats";
-  m.append(w, t, s); $("chat").append(m); $("chat").scrollTop = $("chat").scrollHeight;
-  return { text: t, stats: s };
+// ---- chat -----------------------------------------------------------------------------
+function addMessage(cls, text) {
+  const chat = $("chat"); chat.querySelector(".empty")?.remove();
+  const m = el("div", "msg " + cls), body = el("span", "", text); m.append(body); chat.append(m);
+  chat.scrollTop = chat.scrollHeight;
+  return { root: m, body, into: body };
+}
+function onToken(e) {
+  if (!bot) return;
+  for (const [piece, kept] of e.pieces) {
+    piece.split("**").forEach((text, i) => {  // models write markdown: show **bold** as bold
+      if (i > 0) bot.into = bot.into === bot.body ? bot.body.appendChild(el("strong")) : bot.body;
+      if (text) bot.into.append(kept ? el("span", "kept", text) : document.createTextNode(text));
+    });
+  }
+  if (e.pieces.some((p) => p[1])) $("legend").hidden = false;
+  $("chat").scrollTop = $("chat").scrollHeight;
+  renderGuesses(e);
+}
+function renderGuesses(e) {
+  const g = $("guesses"); g.replaceChildren();
+  if (!e.guesses || !e.guesses.length) { g.append(el("span", "tile", "no guesses this pass")); return; }
+  e.guesses.forEach((text, i) => {
+    const t = el("span", "tile " + (i < e.kept ? "kept" : i === e.kept ? "miss" : ""), JSON.stringify(text).slice(1, -1));
+    t.title = i < e.kept ? "confirmed by the model" : i === e.kept ? "the model picked differently" : "not checked: an earlier guess missed";
+    g.append(t);
+  });
 }
 
-function send() {
-  const text = $("input").value.trim();
-  if (!text || $("send").disabled) return;
-  $("input").value = "";
-  post("/api/ask", { text, temperature: Number($("temperature").value), max_new_tokens: Number($("maxnew").value) });
-}
-
-// ---------- telemetry ----------
+// ---- meters ---------------------------------------------------------------------------
 function onPass(p) {
-  const rate = p.tokens / p.seconds;
-  if (p.phase === "decode") {
-    decodeTimes.push(p.seconds); if (decodeTimes.length > 8) decodeTimes.shift();
-    const avg = decodeTimes.reduce((a, b) => a + b, 0) / decodeTimes.length;
-    $("t-decode").textContent = fmt(1 / avg, avg > 1 ? 2 : 1);
-    $("t-latency").textContent = fmt(p.seconds * 1000, 0);
-    $("lat-last").textContent = `${fmt(p.seconds * 1000, 0)} ms`;
-    charts.latency.push(p.seconds * 1000);
-  } else {
-    $("t-prompt").textContent = fmt(rate, rate < 10 ? 2 : 1);
-    assistant && (assistant.stats.textContent = `reading the prompt: ${p.done}/${p.total} tokens`);
-  }
-  if (p.usb_bytes) {
-    const rateMB = mb(p.usb_bytes) / p.seconds;
-    $("t-usb").textContent = fmt(rateMB, 0); $("usb-last").textContent = `${fmt(rateMB, 0)} MB/s`;
-    charts.usb.push(rateMB);
-  }
-  if (p.device_seconds !== null && p.device_seconds !== undefined) $("t-busy").textContent = fmt(100 * p.device_seconds / p.seconds, 0) + "%";
-  $("t-ctx").textContent = `${p.context_used}`; $("t-ctx-u").textContent = `of ${p.context} tokens`;
-  renderStages(p);
-  if (p.layer_seconds) paintLayers(p.layer_seconds, -1);
-  onHost(p);
+  passes.push(p); if (passes.length > 80) passes.shift();
+  if (p.phase === "decode" && turn) { turn.tokens += p.emitted || 1; turn.seconds += p.seconds; turn.passes += 1; }
+  const rate = turn && turn.seconds ? turn.tokens / turn.seconds : null;
+  $("r-rate").textContent = rate == null ? "–" : rate.toFixed(rate >= 10 ? 1 : 2);
+  $("c-rate").textContent = p.phase === "prefill" ? `reading the prompt, ${p.done} of ${p.total}` : `decoding, ${turn ? turn.tokens : 0} tokens so far`;
+  $("r-pass").textContent = p.seconds.toFixed(p.seconds >= 10 ? 1 : 2);
+  $("c-pass").textContent = `${p.phase === "prefill" ? "prompt" : "decode"} pass, ${p.tokens} token${p.tokens === 1 ? "" : "s"} in`;
+  if (turn && turn.passes) { $("r-tpp").textContent = (turn.tokens / turn.passes).toFixed(2); $("c-tpp").textContent = `over ${turn.passes} decode passes`; }
+  if (p.context != null && $("ctx-bar")) { $("ctx-bar").firstChild.style.width = `${100 * p.context_used / p.context}%`; $("ctx-text").textContent = `${p.context_used} / ${p.context}`; }
+  if (p.speculation) renderSpec(p.speculation);
+  renderStages(p); drawScope(); onHost(p);
 }
-
+function renderSpec(s) {
+  const kv = $("spec-kv"); kv.replaceChildren();
+  [["decode passes", s.passes], ["tokens guessed", s.drafted],
+   ["guesses confirmed", s.drafted ? `${s.accepted} (${(100 * s.accepted / s.drafted).toFixed(0)}%)` : "–"]]
+    .forEach(([k, v]) => kv.append(el("span", "", k), el("span", "", String(v))));
+}
 function renderStages(p) {
-  const parts = [];
-  if (p.device_seconds !== null && p.device_seconds !== undefined) {
-    const stages = Object.entries(p.stages);
-    const receive = stages.find(([k]) => k === "<Receive-Tensor>");
-    if (receive) parts.push(["USB receive (device side)", receive[1], css("--series-2")]);
-    const compute = stages.filter(([k]) => k !== "<Receive-Tensor>").sort((a, b) => b[1] - a[1]);
-    let other = 0;
-    for (const [name, sec] of compute) {
-      if (!stageColor.has(name) && stageColor.size < SLOTS.length) stageColor.set(name, css(SLOTS[stageColor.size]));
-      if (stageColor.has(name)) parts.push([name, sec, stageColor.get(name)]); else other += sec;
+  const t = groupTimes(p), total = p.seconds;
+  $("stage-total").textContent = `${fmt(total, 3)} s`;
+  const bar = $("stagebar"), list = $("stages"); bar.replaceChildren(); list.replaceChildren();
+  for (const g of GROUPS) {
+    if (!t[g.key]) continue;
+    const seg = el("i"); seg.style.background = css(g.color); seg.style.flex = String(t[g.key]); seg.title = groupName(g, p); bar.append(seg);
+    const sw = el("span", "sw"); sw.style.background = css(g.color);
+    list.append(sw, el("span", "", groupName(g, p)), el("span", "v", `${(t[g.key] * 1000).toFixed(0)} ms`), el("span", "v", `${(100 * t[g.key] / total).toFixed(0)}%`));
+  }
+  if (p.device_seconds == null) list.append(el("span", "note", "This engine has no device stages: everything runs on the host."));
+}
+let scopeBars = [];
+function drawScope() {
+  const c = $("scope"), ratio = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (!w) return;
+  c.width = w * ratio; c.height = h * ratio;
+  const g = c.getContext("2d"); g.scale(ratio, ratio);
+  const max = Math.max(0.001, ...passes.map((p) => p.seconds)), top = 14;
+  g.strokeStyle = css("--line"); g.lineWidth = 1;
+  for (let k = 0; k <= 2; k++) { const y = Math.round(h - (h - top) * k / 2) - 0.5; g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke(); }
+  g.fillStyle = css("--faint"); g.font = `11px ${css("--ui")}`; g.fillText(`${fmt(max, max >= 1 ? 1 : 2)} s`, 0, 10);
+  const slot = w / 80, bw = Math.max(2, slot - 2);
+  scopeBars = [];
+  passes.forEach((p, i) => {
+    const x = w - (passes.length - i) * slot + 1, t = groupTimes(p);
+    let y = h;
+    for (const grp of GROUPS) {
+      if (!t[grp.key]) continue;
+      const hh = (h - top) * t[grp.key] / max;
+      g.fillStyle = css(grp.color); g.fillRect(x, y - hh, bw, Math.max(hh - 1, 0.5));  // 1 px gap between stacked parts
+      y -= hh;
     }
-    if (other > 0) parts.push(["other stages", other, css("--series-7")]);
-    const outside = state.loaded && state.loaded.device === "MYRIAD" ? "host & USB link" : "outside the graph's stages";
-    parts.push([outside, Math.max(0, p.seconds - p.device_seconds), css("--neutral")]);
-  } else {
-    parts.push(["host CPU", p.seconds, css("--neutral")]);
-  }
-  const total = parts.reduce((a, [, s]) => a + s, 0) || 1;
-  const bar = $("stagebar"); bar.replaceChildren();
-  const legend = $("stagelegend"); legend.replaceChildren();
-  for (const [name, sec, color] of parts) {
-    const seg = document.createElement("div"); seg.style.flex = String(sec / total); seg.style.background = color;
-    seg.title = `${name}: ${fmt(sec * 1000, 1)} ms`; bar.append(seg);
-    const sw = document.createElement("span"); sw.className = "sw"; sw.style.background = color;
-    const n = document.createElement("span"); n.textContent = name;
-    const ms = document.createElement("span"); ms.className = "num"; ms.textContent = `${fmt(sec * 1000, 1)} ms`;
-    const pct = document.createElement("span"); pct.className = "num"; pct.textContent = `${fmt(100 * sec / total, 0)}%`;
-    legend.append(sw, n, ms, pct);
-  }
+    scopeBars.push({ x0: x - 1, x1: x + slot - 1, p });
+  });
+  const last = passes[passes.length - 1];
+  $("scope-note").textContent = last && last.device_seconds != null ? `stick busy ${(100 * last.device_seconds / last.seconds).toFixed(0)}% of the last pass` : "newest on the right";
 }
-
-function mix(a, b, t) {
-  const pa = a.match(/\w\w/g).map((h) => parseInt(h, 16)), pb = b.match(/\w\w/g).map((h) => parseInt(h, 16));
-  return "#" + pa.map((v, i) => Math.round(v + (pb[i] - v) * t).toString(16).padStart(2, "0")).join("");
-}
-
-let layerTimes = [];
-function paintLayers(times, active) {
-  const cells = $("layers").children;
-  const max = Math.max(...times), min = Math.min(...times);
-  for (let i = 0; i < cells.length; i++) {
-    const t = times[i];
-    cells[i].classList.toggle("active", i === active);
-    if (t === undefined) continue;
-    cells[i].style.background = mix(css("--ramp-low"), css("--ramp-high"), max > min ? (t - min) / (max - min) : 0.5);
-    cells[i].title = `layer ${i + 1}: ${fmt(t * 1000, 0)} ms`;
-  }
-}
-
-function onLayer(e) {
-  if (e.index === 0) layerTimes = [];
-  layerTimes[e.index] = e.seconds;
-  paintLayers(layerTimes, e.index + 1 < $("layers").children.length ? e.index + 1 : -1);
-}
+function showTip(ev, text) { const t = $("tip"); t.textContent = text; t.style.display = "block"; t.style.left = `${Math.min(ev.clientX + 14, innerWidth - 300)}px`; t.style.top = `${ev.clientY + 14}px`; }
+function hideTip() { $("tip").style.display = "none"; }
+$("scope").addEventListener("mousemove", (ev) => {
+  const x = ev.clientX - ev.target.getBoundingClientRect().left, hit = scopeBars.find((b) => x >= b.x0 && x < b.x1);
+  if (!hit) return hideTip();
+  const p = hit.p, t = groupTimes(p);
+  const lines = [`${p.phase === "prefill" ? "prompt" : "decode"} pass: ${fmt(p.seconds, 3)} s, ${p.tokens} in, ${p.emitted || (p.phase === "prefill" ? 0 : 1)} out`];
+  GROUPS.forEach((grp) => { if (t[grp.key]) lines.push(`${groupName(grp, p).padEnd(30)}${(t[grp.key] * 1000).toFixed(0).padStart(6)} ms`); });
+  showTip(ev, lines.join("\n"));
+});
+$("scope").addEventListener("mouseleave", hideTip);
+$("layers").addEventListener("mousemove", (ev) => { const t = ev.target.closest("[data-tip]"); t ? showTip(ev, t.dataset.tip) : hideTip(); });
+$("layers").addEventListener("mouseleave", hideTip);
 
 function onHost(h) {
-  if (h.temperature !== null && h.temperature !== undefined) {
-    $("t-temp").textContent = fmt(h.temperature, 1); $("tempchip").textContent = `VPU ${fmt(h.temperature, 1)} °C`;
-    $("temp-last").textContent = `${fmt(h.temperature, 1)} °C`; charts.temp.push(h.temperature);
+  if (h.temperature != null) {
+    temps.push(h.temperature); if (temps.length > 300) temps.shift();
+    $("r-temp").textContent = h.temperature.toFixed(1);
+    $("c-temp").textContent = temps.length > 1 ? `Myriad X, ${Math.min(...temps).toFixed(1)} to ${Math.max(...temps).toFixed(1)} °C` : "Myriad X, °C";
   }
-  if (h.cpu_percent !== undefined) $("t-cpu").textContent = fmt(h.cpu_percent, 0);
-  if (h.peak_rss) $("t-mem").textContent = fmt(h.peak_rss / 2 ** 30, 1);
+  const kv = $("host-kv"), loaded = state && state.loaded; kv.replaceChildren();
+  const mb = (b) => `${(b / 1e6).toFixed(b >= 1e8 ? 0 : 1)} MB`;
+  const rows = [];
+  if (loaded && loaded.usb_bytes) rows.push(["over USB each pass", mb(loaded.usb_bytes)]);
+  if (loaded && loaded.weight_bytes) rows.push([loaded.kind === "streamed" ? "of it, weights" : "weights on the stick", mb(loaded.weight_bytes)]);
+  const last = passes[passes.length - 1];
+  if (loaded && loaded.usb_bytes && last && last.device_seconds != null) rows.push(["USB and host time", `${fmt(last.seconds - last.device_seconds, 2)} s`]);
+  rows.push(["host CPU, this process", `${fmt(h.cpu_percent, 0)}%`], ["peak host memory", `${(h.peak_rss / 1e9).toFixed(2)} GB`]);
+  rows.forEach(([k, v]) => kv.append(el("span", "", k), el("span", "", v)));
 }
 
-// ---------- events ----------
-const events = new EventSource("/events");
-events.onmessage = (message) => {
-  const e = JSON.parse(message.data);
-  switch (e.type) {
-    case "state": renderState(e); break;
-    case "log": log(e.text); break;
-    case "error": log(e.text, true); if (assistant) { assistant.text.classList.remove("cursor"); assistant.stats.textContent = e.text; assistant.stats.classList.add("err"); assistant = null; } break;
-    case "user": bubble("user", e.text); assistant = bubble("assistant", ""); assistant.text.classList.add("cursor"); turnTokens = 0; break;
-    case "token": if (assistant) { assistant.text.textContent += e.text; turnTokens += 1; assistant.stats.textContent = `writing · ${turnTokens} pieces`; $("chat").scrollTop = $("chat").scrollHeight; } break;
-    case "turn": if (assistant) { assistant.text.classList.remove("cursor"); assistant.stats.textContent = `${turnTokens} pieces · ${fmt(e.seconds, 1)} s${e.stopped ? " · stopped" : ""}`; assistant = null; } break;
-    case "reset": $("chat").replaceChildren(); break;
-    case "pass": onPass(e); break;
-    case "layer": onLayer(e); break;
-    case "host": onHost(e); break;
-  }
-};
-events.onerror = () => { $("sticktext").textContent = "demo stopped"; $("stickdot").className = "dot"; };
+// ---- events ---------------------------------------------------------------------------
+function connect() {
+  const events = new EventSource("/events");
+  events.onopen = () => { connected = true; if (state) renderStatus(); };
+  events.onerror = () => { connected = false; if (state) renderStatus(); };
+  events.onmessage = (m) => {
+    const e = JSON.parse(m.data);
+    switch (e.type) {
+      case "state":
+        state = e; connected = true;
+        if (!selected) selected = (e.loaded && e.loaded.model) || e.models[0].key;
+        if (e.loaded && !settings.device) {  // first state: start from what is loaded
+          const l = e.loaded;
+          Object.assign(settings, { device: l.device, context: l.context, drafter: l.guesses || "off" },
+                        l.weights ? { weights: l.weights, block: l.block } : {});
+        }
+        renderAll(); renderLoaded(e.loaded); break;
+      case "log": log(e.text); break;
+      case "error":
+        log(e.text, true);
+        if (bot) { bot.root.classList.remove("writing"); bot.root.append(el("span", "stats err", e.text)); bot = null; } break;
+      case "user":
+        addMessage("user", e.text); bot = addMessage("bot writing", ""); turn = { tokens: 0, seconds: 0, passes: 0 }; break;
+      case "token": onToken(e); break;
+      case "turn":
+        if (bot) {
+          bot.root.classList.remove("writing");
+          const s = e.speculation, perPass = s && s.passes ? `, ${(e.tokens / s.passes).toFixed(2)} per pass` : "";
+          const rate = turn && turn.seconds ? `, ${(turn.tokens / turn.seconds).toFixed(2)} tokens/s decoding` : "";
+          bot.root.append(el("span", "stats num", `${e.tokens} tokens in ${fmt(e.seconds, 1)} s${perPass}${rate}${e.stopped ? ", stopped" : ""}`));
+          bot = null;
+        } break;
+      case "reset": $("chat").replaceChildren(); $("legend").hidden = true; break;
+      case "pass": onPass(e); break;
+      case "layer": onLayer(e.index, e.seconds); break;
+      case "host": onHost(e); break;
+    }
+  };
+}
+connect();
 
-$("load").onclick = () => {
-  const device = document.querySelector("input[name=device]:checked");
-  if (!device) return;
-  charts.latency.clear(); charts.usb.clear(); decodeTimes = [];
-  post("/api/load", { model: selected, device: device.value, weights: $("weights").value,
-    context: Number($("context").value), block: Number($("block").value) });
+$("load").onclick = () => post("/api/load", { model: selected, device: settings.device, weights: settings.weights,
+  context: settings.context, block: settings.block, drafter: settings.drafter });
+$("composer").onsubmit = (ev) => {
+  ev.preventDefault();
+  const text = $("text").value.trim(); if (!text || $("send").disabled) return;
+  $("text").value = "";
+  post("/api/ask", { text, temperature: Number($("temp").value), max_new_tokens: Number($("max").value) });
 };
-$("send").onclick = send;
-$("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+$("temp").oninput = () => $("temp-out").textContent = $("temp").value;
+$("max").oninput = () => $("max-out").textContent = $("max").value;
 $("stop").onclick = () => post("/api/stop");
-$("reset").onclick = () => post("/api/reset");
+$("clear").onclick = () => post("/api/reset");
 $("rescan").onclick = () => post("/api/rescan");
-$("quit").onclick = () => post("/api/quit");
+$("quit").onclick = () => { post("/api/quit"); log("Quitting: finishing the pass in flight, then releasing the stick."); };
+addEventListener("resize", drawScope);
 </script>
 </body>
 </html>

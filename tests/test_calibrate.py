@@ -54,3 +54,13 @@ def test_output_shift_keeps_headroom_inside_fp16():
         assert output_range * 2.0 ** k * HEADROOM <= FP16_MAX < output_range * 2.0 ** (k + 1) * HEADROOM or k == 14
     assert output_shift(1e-9) == 14  # capped: 2**-14 is the smallest normal FP16
     assert output_shift(30000.0) == 0  # never scaled down
+
+
+def test_residual_scale_keeps_the_stream_inside_fp16():
+    from stickllm.calibrate import HEADROOM, residual_scale
+    from stickllm.weights import ModelConfig
+
+    config = ModelConfig(hidden=8, layers=2, heads=2, kv_heads=1, head_dim=4, ffn=8, vocab=4, eps=1e-6, rope_theta=1e4)
+    assert residual_scale(config, {"l0_residual": 900.0, "l1_residual": 1700.0}) == 1.0
+    scale = residual_scale(config, {"l0_residual": 30.0, "l1_residual": 102956.0})  # Gemma 3 270M's peak
+    assert scale == 8.0 and 102956.0 / scale * HEADROOM <= 65504

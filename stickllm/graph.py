@@ -1,5 +1,5 @@
-"""Build a static-shape, FP16 OpenVINO graph of one Llama decode step that the
-Myriad X can run.
+"""Build static-shape, FP16 OpenVINO graphs of a decoder layer and of a whole
+decode step that the Myriad X can run.
 
 The Myriad plugin has no dynamic shapes and no device-resident state, so the
 graph takes one token's embedding plus the whole KV cache as inputs and returns
@@ -19,13 +19,18 @@ Two things the Myriad X needs that a straight port gets wrong:
   (25936 * 8 > 65504) and saturate. calibrate.py finds those layers and the
   engine runs them on the SHAVE vector cores instead (MYRIAD_HW_BLACK_LIST).
 
-Every per-channel gain and scale is folded into the next matmul's weights, so
-the device runs MatMul, MVN, Softmax, Sigmoid and a few reshapes, nothing else.
+Every gain and scale that precedes a matmul is folded into its weights, so a
+Llama layer runs MatMul, MVN, Softmax, Sigmoid and a few reshapes, nothing else.
+The other families add an elementwise op or two each: biases, gains after
+normalized query/key heads and after Gemma's output norms, GELU (written with a
+sigmoid) and Gemma 2's tanh soft-caps.
 """
 
 from pathlib import Path
 
 import numpy as np
+
+from .weights import rope_tables, rotate_half_matrix
 
 try:  # OpenVINO 2022.3, the last release with the Myriad plugin
     import openvino.runtime as ov
@@ -64,14 +69,17 @@ def device_options(device, profile=False, **myriad):
 
 
 def stage_seconds(request, into):
-    """Add the last infer's device time per stage type to `into`; return the total.
+    """Add the last infer's device compute time per stage type to `into`; return the total.
 
     Stages the Myriad runs on its neural compute engine are marked " · NCE";
-    the rest run on the SHAVE vector cores.
+    the rest run on the SHAVE vector cores. The "<Receive-Tensor>" timers are
+    left out: on a streamed Llama 3.2 1B pass they add up to 10 s of a 5.6 s
+    pass, so they overlap and are not wall time, while the compute stages (3.5 s)
+    plus the upload at the measured 263 MB/s (2.1 s) account for the whole pass.
     """
     total = 0.0
     for info in request.get_profiling_info():
-        if info.status != ov.ProfilingInfo.Status.EXECUTED:
+        if info.status != ov.ProfilingInfo.Status.EXECUTED or info.node_type == "<Receive-Tensor>":
             continue
         seconds = info.real_time.total_seconds()
         key = info.node_type + (" · NCE" if "HwOp" in info.exec_type else "")
@@ -110,35 +118,112 @@ def _rms_norm(x, hidden, eps, rows=1):
     return op.reshape(first, _i64(rows, hidden), False)
 
 
-def _rotate_half_matrix(head_dim):
-    """R with x @ R == concat(-x[half:], x[:half]) along the last axis."""
-    half = head_dim // 2
-    r = np.zeros((head_dim, head_dim), np.float32)
-    r[np.arange(half) + half, np.arange(half)] = -1.0
-    r[np.arange(half), np.arange(half) + half] = 1.0
-    return r
+def _scalar(value):
+    return op.constant(np.array([value], F16))
 
 
-def build_decode_graph(config, linears, max_len):
+def _activate(gate, kind):
+    """gate * sigmoid(gate) (SiLU), or GELU's tanh form written with a sigmoid:
+    0.5 * (1 + tanh(z)) == sigmoid(2z). x**3 may overflow FP16 to inf for |x| > 40,
+    where the sigmoid saturates to exactly 0 or 1 anyway."""
+    if kind == "gelu_tanh":
+        cube = op.multiply(op.multiply(gate, gate), gate)
+        z = op.multiply(op.add(gate, op.multiply(cube, _scalar(0.044715))), _scalar(2 * np.sqrt(2 / np.pi)))
+        return op.multiply(gate, op.sigmoid(z))
+    return op.multiply(gate, op.sigmoid(gate))
+
+
+def _softcap(x, cap):
+    return op.multiply(op.tanh(op.multiply(x, _scalar(1 / cap))), _scalar(cap)) if cap else x
+
+
+def transformer_layer(config, h, tokens, linear, vector, cos, sin, mask, past_k, past_v):
+    """One transformer layer over `tokens` rows of h [tokens, hidden].
+
+    linear(x, kind) is x @ W^T for kind in qkv, o, gate_up, down. vector(kind) is
+    a per-layer vector, already tiled to the shape it is used at (no broadcasting):
+    qkv_bias [tokens, rows * head_dim], post_attn and post_mlp [tokens, hidden],
+    qk_gain [tokens, heads + kv_heads, head_dim] or None when the caller folds the
+    query/key gains into cos and sin. cos, sin [tokens, heads + kv_heads, head_dim],
+    or None for a layer without RoPE. mask broadcasts to the scores
+    [kv_heads, tokens * heads/kv_heads, past + tokens]; past_k, past_v [kv_heads, past, head_dim].
+    Returns (h_out [tokens, hidden], k, v [kv_heads, tokens, head_dim]).
+    """
+    c, S = config, tokens
+    hidden, d, kvh, heads = c.hidden, c.head_dim, c.kv_heads, c.heads
+    rep, qk_rows = heads // kvh, heads + kvh
+
+    qkv = linear(_rms_norm(h, hidden, c.residual_eps, rows=S), "qkv")
+    if c.qkv_bias:
+        qkv = op.add(qkv, vector("qkv_bias"))
+    qk, v = op.variadic_split(op.reshape(qkv, _i64(S, qk_rows + kvh, d), False), _i64(1), _i64(qk_rows, kvh)).outputs()
+    if c.qk_norm:
+        qk = op.reshape(_rms_norm(op.reshape(qk, _i64(S * qk_rows, d), False), d, c.eps, rows=S * qk_rows),
+                        _i64(S, qk_rows, d), False)
+        gain = vector("qk_gain")
+        if gain is not None:
+            qk = op.multiply(qk, gain)
+    if cos is not None:
+        rotate = _const(rotate_half_matrix(d, c.rope_dim))
+        qk = op.add(op.multiply(qk, cos), op.multiply(op.matmul(qk, rotate, False, False), sin))
+    q, k = op.variadic_split(qk, _i64(1), _i64(heads, kvh)).outputs()
+    q = op.reshape(op.transpose(op.reshape(q, _i64(S, kvh, rep, d), False), _i64(1, 0, 2, 3)), _i64(kvh, S * rep, d), False)
+    k = op.transpose(k, _i64(1, 0, 2))  # [kvh, S, d]
+    v = op.transpose(v, _i64(1, 0, 2))
+    scores = _softcap(op.matmul(q, op.concat([past_k, k], 1), False, True), c.attn_softcap)
+    attn = op.matmul(op.softmax(op.add(scores, mask), 2), op.concat([past_v, v], 1), False, False)
+    attn = op.reshape(op.transpose(op.reshape(attn, _i64(kvh, S, rep, d), False), _i64(1, 0, 2, 3)), _i64(S, heads * d), False)
+    o = linear(attn, "o")
+    if c.post_norms:
+        o = op.multiply(_rms_norm(o, hidden, c.eps, rows=S), vector("post_attn"))
+    h1 = op.add(h, o)
+
+    gate, up = op.split(linear(_rms_norm(h1, hidden, c.residual_eps, rows=S), "gate_up"), op.constant(np.int64(1)), 2).outputs()
+    down = linear(op.multiply(_activate(gate, c.activation), up), "down")
+    if c.post_norms:
+        down = op.multiply(_rms_norm(down, hidden, c.eps, rows=S), vector("post_mlp"))
+    return op.add(h1, down), k, v
+
+
+def tiled_vectors(config, vectors, layer, tokens):
+    """layer_vectors' entries for `layer`, tiled to the shapes transformer_layer
+    takes them at, FP16 (qk_gain only for callers that do not fold it into cos/sin)."""
+    c, i = config, layer
+    tiled = {}
+    if c.qkv_bias:
+        tiled["qkv_bias"] = np.tile(vectors[f"l{i}_qkv_bias"], (tokens, 1))
+    if c.qk_norm:
+        gains = np.concatenate([np.tile(vectors[f"l{i}_q_gain"], (c.heads, 1)),
+                                np.tile(vectors[f"l{i}_k_gain"], (c.kv_heads, 1))])
+        tiled["qk_gain"] = np.tile(gains, (tokens, 1, 1))
+    if c.post_norms:
+        tiled["post_attn"] = np.tile(vectors[f"l{i}_post_attn"], (tokens, 1))
+        tiled["post_mlp"] = np.tile(vectors[f"l{i}_post_mlp"], (tokens, 1))
+    return {k: np.ascontiguousarray(a, dtype=F16) for k, a in tiled.items()}
+
+
+def build_decode_graph(config, linears, vectors, max_len):
     """Return an ov.Model for one decode step over a cache of `max_len` slots.
 
-    `linears` is weights.linear_weights(config, weights).
-    Inputs:  x [1, hidden] token embedding; cos, sin [heads + 2*kv_heads, head_dim]
-             (rows for V are 1 and 0); mask [1, 1, max_len + 1] additive, last
-             slot is the current token; past_k_i, past_v_i [kv_heads, max_len, head_dim].
+    `linears` is weights.linear_weights(config, weights), `vectors` weights.layer_vectors.
+    Inputs:  x [1, hidden] token embedding; cos, sin [1, heads + kv_heads, head_dim],
+             and cos_local, sin_local for models with a local RoPE; mask [1, 1, max_len + 1]
+             additive, last slot is the current token; past_k_i, past_v_i [kv_heads, max_len, head_dim].
     Outputs: logits [1, vocab]; kv [layers * 2, kv_heads, head_dim] holding each
              layer's new K row (rotated) then new V row.
     """
     c = config
-    hidden, d, kvh, heads = c.hidden, c.head_dim, c.kv_heads, c.heads
-    rep, rows = heads // kvh, heads + 2 * kvh
+    hidden, d, kvh = c.hidden, c.head_dim, c.kv_heads
+    qk_rows = c.heads + kvh
 
     x = op.parameter([1, hidden], F16, name="x")
-    cos = op.parameter([rows, d], F16, name="cos")
-    sin = op.parameter([rows, d], F16, name="sin")
     mask = op.parameter([1, 1, max_len + 1], F16, name="mask")
-    params = [x, cos, sin, mask]
-    rotate = _const(_rotate_half_matrix(d))
+    params = [x, mask]
+    rope = []
+    for suffix in ("", "_local")[: len(rope_tables(c))]:
+        pair = (op.parameter([1, qk_rows, d], F16, name="cos" + suffix), op.parameter([1, qk_rows, d], F16, name="sin" + suffix))
+        params += pair
+        rope.append(pair)
 
     h = x
     new_kv = []
@@ -146,30 +231,16 @@ def build_decode_graph(config, linears, max_len):
         past_k = op.parameter([kvh, max_len, d], F16, name=f"past_k_{i}")
         past_v = op.parameter([kvh, max_len, d], F16, name=f"past_v_{i}")
         params += [past_k, past_v]
-
-        qkv = _linear(_rms_norm(h, hidden, eps=c.eps), linears, f"l{i}_qkv")
-        qkv = op.reshape(qkv, _i64(rows, d), False)
-        qkv = op.add(op.multiply(qkv, cos), op.multiply(op.matmul(qkv, rotate, False, False), sin))
-        q, k_new, v_new = op.variadic_split(qkv, _i64(0), _i64(heads, kvh, kvh)).outputs()
-        q = op.reshape(q, _i64(kvh, rep, d), False)
-        k_new = op.reshape(k_new, _i64(kvh, 1, d), False)
-        v_new = op.reshape(v_new, _i64(kvh, 1, d), False)
+        consts = tiled_vectors(c, vectors, i, 1)
+        kind = c.layer_rope[i] if c.layer_rope else 0
+        cos, sin = rope[kind] if kind >= 0 else (None, None)
+        h, k_new, v_new = transformer_layer(
+            c, h, 1, lambda t, name, i=i: _linear(t, linears, f"l{i}_{name}"),
+            lambda name, consts=consts: _const(consts[name]), cos, sin, mask, past_k, past_v)
         new_kv += [op.reshape(k_new, _i64(1, kvh, d), False), op.reshape(v_new, _i64(1, kvh, d), False)]
 
-        keys = op.concat([past_k, k_new], 1)
-        values = op.concat([past_v, v_new], 1)
-        scores = op.add(op.matmul(q, keys, False, True), mask)
-        attn = op.matmul(op.softmax(scores, 2), values, False, False)
-        attn = op.reshape(attn, _i64(1, hidden), False)
-        h = op.add(h, _linear(attn, linears, f"l{i}_o"))
-
-        gate_up = _linear(_rms_norm(h, hidden, eps=c.eps), linears, f"l{i}_gate_up")
-        gate, up = op.variadic_split(gate_up, _i64(1), _i64(c.ffn, c.ffn)).outputs()
-        act = op.multiply(op.multiply(gate, op.sigmoid(gate)), up)
-        h = op.add(h, _linear(act, linears, f"l{i}_down"))
-
-    logits = _linear(_rms_norm(h, hidden, eps=c.eps), linears, "lm_head")
+    logits = _softcap(_linear(_rms_norm(h, hidden, eps=c.residual_eps), linears, "lm_head"), c.final_softcap)
     kv = op.concat(new_kv, 0)
     logits.output(0).get_tensor().set_names({"logits"})
     kv.output(0).get_tensor().set_names({"kv"})
-    return ov.Model([logits, kv], params, "llama_decode_step")
+    return ov.Model([logits, kv], params, "decode_step")

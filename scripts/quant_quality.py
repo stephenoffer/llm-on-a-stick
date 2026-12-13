@@ -16,10 +16,9 @@ import gc
 import time
 
 import numpy as np
-from tokenizers import Tokenizer
 
 from stickllm.calibrate import NEW_TOKENS, PROMPTS
-from stickllm.chat import encode, template_for
+from stickllm.chat import encode, load_chat
 from stickllm.cpu import CpuLlama
 from stickllm.models import MODELS, download
 from stickllm.quant import dequantize, parse_format, quantize
@@ -47,8 +46,7 @@ def main():
 
     model_dir = download(args.model)
     config, weights = load_model(model_dir)
-    tokenizer = Tokenizer.from_file(f"{model_dir}/tokenizer.json")
-    template = template_for(tokenizer)
+    tokenizer, template = load_chat(model_dir)
     reference = linear_weights(config, weights, np.float32)
     max_len = 256
 

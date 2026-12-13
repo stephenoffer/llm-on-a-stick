@@ -1,8 +1,11 @@
 """Chat with an LLM running on an Intel Neural Compute Stick 2.
 
     python -m stickllm                        SmolLM2-135M, resident on the stick
-    python -m stickllm --model llama3.2-1b    Llama 3.2 1B, int4 weights streamed per layer
+    python -m stickllm --model qwen3-0.6b     any model in --list, int4 weights streamed per layer
     python -m stickllm --model granite4.2-3b  Granite 4.2 3B, LMArena's best at 3B parameters or fewer
+    python -m stickllm --draft lookup         speculative decoding: guess tokens from the chat so far
+    python -m stickllm --draft model          ... or with the model's small sibling on the host CPU
+    python -m stickllm --list                 the models, with their LMArena ratings
     stickllm-demo                             pop-up window: switch models, watch the hardware
     python -m stickllm --prompt "..."         answer one prompt and exit
     python -m stickllm --cpu                  same chat on the float32 numpy reference
@@ -11,17 +14,15 @@
 import argparse
 import time
 from collections import deque
-from pathlib import Path
 
 from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
-from tokenizers import Tokenizer
 
-from .chat import Conversation
-from .models import MODELS, download, load_engine
+from .chat import Conversation, load_chat
+from .models import ARENA_SNAPSHOT, DRAFTERS, MODELS, download, load_drafter, load_engine
 
 BARS = "▁▂▃▄▅▆▇█"
 
@@ -48,6 +49,7 @@ class Telemetry:
         self.prefill_done = self.prefill_total = 0
         self.prefill_seconds = self.decode_seconds = 0.0
         self.decoded = 0
+        self.speculation = None
 
     def read_temperature(self):
         if self.on_stick and time.monotonic() - self.temp_read_at > 0.5:
@@ -66,6 +68,10 @@ class Telemetry:
         if self.decoded:
             grid.add_row("decode", f"{self.decoded / self.decode_seconds:5.1f} tok/s  "
                                    f"{self.latency_ms[-1]:5.1f} ms/token  [green]{sparkline(self.latency_ms)}[/]")
+        s = self.speculation
+        if s and s["passes"]:
+            grid.add_row("speculation", f"{(self.decoded or 0) / s['passes']:4.2f} tokens per pass  "
+                                        f"{s['accepted']}/{s['drafted']} guesses kept")
         fill = int(24 * cached / self.engine.max_len)
         grid.add_row("context", f"[yellow]{'█' * fill}{'░' * (24 - fill)}[/] {cached}/{self.engine.max_len}")
         if self.on_stick:
@@ -111,18 +117,23 @@ def run_turn(console, conversation, telemetry, prompt, max_new_tokens):
                 telemetry.prefill_done, telemetry.prefill_total, seconds = data
                 telemetry.prefill_seconds += seconds
             else:
-                piece, seconds = data
+                piece, seconds, detail = data
                 reply.append(piece)
-                telemetry.decoded += 1
+                telemetry.decoded += detail["tokens"]
                 telemetry.decode_seconds += seconds
-                telemetry.latency_ms.append(seconds * 1000)
+                telemetry.latency_ms.append(seconds / detail["tokens"] * 1000)
+            telemetry.speculation = conversation.speculation
             telemetry.read_temperature()
             live.update(frame())
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", choices=MODELS, default="smollm2-135m")
+    parser.add_argument("--model", choices=MODELS, default="smollm2-135m", metavar="MODEL",
+                        help="one of --list (default smollm2-135m)")
+    parser.add_argument("--list", action="store_true", help="list the models and exit")
+    parser.add_argument("--draft", choices=DRAFTERS, default="off",
+                        help="streamed models: speculative decoding with prompt lookup or a draft model")
     parser.add_argument("--weights", default="int4", help="streamed models: int4 (default), int4g<group> or int8")
     parser.add_argument("--block", type=int, default=8, help="streamed models: prompt tokens per weight upload")
     parser.add_argument("--prompt", help="answer this one prompt and exit")
@@ -138,6 +149,9 @@ def main():
     args = parser.parse_args()
 
     console = Console(record=bool(args.save_svg))
+    if args.list:
+        console.print(model_table())
+        return
     try:
         chat(console, args)
     finally:
@@ -145,18 +159,32 @@ def main():
             console.save_svg(args.save_svg, title="LLM on a Stick")
 
 
+def model_table():
+    table = Table(title=f"models (LMArena text ratings as of {ARENA_SNAPSHOT})")
+    for column in ("model", "name", "params", "on the stick", "LMArena", "draft model"):
+        table.add_column(column, justify="right" if column in ("params", "LMArena") else "left")
+    for key, m in MODELS.items():
+        arena = f"{m['arena']['rating']:.0f}  #{m['arena']['rank']}" if m["arena"] else "-"
+        table.add_row(key, m["name"], f"{m['params']:.2f} B", "streamed int4" if m["streamed"] else "resident FP16",
+                      arena, m["draft"] or "-")
+    return table
+
+
 def chat(console, args):
     model = MODELS[args.model]
     model_dir = args.model_dir or download(args.model)
-    tokenizer = Tokenizer.from_file(str(Path(model_dir) / "tokenizer.json"))
+    tokenizer, template = load_chat(model_dir)
     with console.status("waking up the stick..." if not args.cpu else "loading weights..."):
         engine = load_engine(args.model, "numpy" if args.cpu else "MYRIAD", model_dir, context=args.context,
                              weights=args.weights, block=args.block, log=lambda m: console.log(m))
+        drafter = load_drafter(args.model, args.draft, args.context)
     on_stick = not args.cpu
     console.print(banner(engine, on_stick, model["name"]))
+    if drafter and getattr(engine, "block", 1) == 1:
+        console.print("[yellow]speculative decoding needs a streamed model; --draft ignored[/]")
 
-    conversation = Conversation(engine, tokenizer, system=args.system, temperature=args.temperature,
-                                top_p=args.top_p, seed=args.seed)
+    conversation = Conversation(engine, tokenizer, template, system=args.system, temperature=args.temperature,
+                                top_p=args.top_p, seed=args.seed, drafter=drafter)
     telemetry = Telemetry(engine, on_stick)
     if args.prompt:
         console.print(Text("you› ", style="bold green") + Text(args.prompt))

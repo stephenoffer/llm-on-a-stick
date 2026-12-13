@@ -25,23 +25,30 @@ therefore stored times 2**k and its output multiplied by 2**-k (exact), with k
 the largest that keeps the matmul's output range, measured on the CPU reference
 with 4x headroom, inside FP16. Larger values also keep the products clear of
 the flush.
+
+qkv and gate_up read an RMSNorm's output, whose gain could be folded into their
+weights. A spiky gain (Gemma's reach 50) then sets the quantization step for whole
+groups, so quant.split_gain decides per matmul how much of the gain to fold; the
+rest arrives as {matmul}_in, a per-channel scale on the input (which also carries
+int4's 1/8). Quantization-aware trained checkpoints (qat) keep their raw weights
+on the Q4_0 grid they were trained for.
 """
 
 import hashlib
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
-from tokenizers import Tokenizer
-
-from . import calibrate, cpu, graph, quant, weights as weights_module
-from .graph import (BLOB_DIR, F16, MASK_VALUE, _i64, _rms_norm, _rotate_half_matrix, device_options, export_blob,
-                    op, ov, stage_seconds)
-from .quant import dequantize, pack_int4, parse_format, quantize, unpack_int4
-from .weights import linear_weights, load_model, rope_cos_sin, rope_inv_freq
+from . import calibrate, chat, cpu, graph, quant, weights as weights_module
+from .graph import BLOB_DIR, F16, MASK_VALUE, _i64, device_options, export_blob, op, ov, stage_seconds, tiled_vectors
+from .quant import dequantize, pack_int4, parse_format, quantize, split_gain, unpack_int4
+from .weights import (input_gains, layer_linears, layer_table, layer_vectors, linear_weights, load_model,
+                      rope_cos_sin, rope_tables)
 
 MATMULS = ("qkv", "o", "gate_up", "down")
+INPUT_SCALED = ("qkv", "gate_up")  # read a norm's output; take {name}_in
 
 
 def matmul_shapes(config):
@@ -52,14 +59,18 @@ def matmul_shapes(config):
             "gate_up": (2 * c.ffn, c.hidden), "down": (c.hidden, c.ffn)}
 
 
-def pack_matmul(weight, bits, group, shift=0):
+def pack_matmul(weight, bits, group, shift=0, grid="search"):
     """The device inputs for weight [out, in]: (codes uint8, scales FP16, unscale FP16 [1]).
 
     int8: codes [out, in] biased by 128, scales [out, 1].
     int4: codes [in / 2, out] as quant.pack_int4, scales [in / group, out] times 8.
-    Scales are stored times 2**shift; the device multiplies the output by unscale = 2**-shift.
+    Scales are stored times 2**shift, less if they would overflow FP16; the device
+    multiplies the output by unscale = 2**-shift.
     """
-    q, scale = quantize(weight, bits, group)
+    q, scale = quantize(weight, bits, group, grid)
+    peak = float(np.abs(scale).max()) * (8 if bits == 4 else 1)
+    if peak > 0:
+        shift = min(shift, int(np.floor(np.log2(calibrate.FP16_MAX / peak))))
     scale = scale * 2.0 ** shift
     unscale = np.array([2.0 ** -shift], F16)
     if bits == 8:
@@ -86,9 +97,14 @@ def _axis(n):
 
 def _qlinear(x, tokens, shape, bits, group, name, params):
     """x [tokens, in] @ W^T, with W arriving quantized as inputs {name}_codes,
-    {name}_scales and {name}_unscale (see pack_matmul)."""
+    {name}_scales and {name}_unscale (see pack_matmul), and for INPUT_SCALED
+    matmuls x first multiplied by the input {name}_in [tokens, in]."""
     out, inp = shape
     unscale = op.parameter([1], F16, name=f"{name}_unscale")
+    if name in INPUT_SCALED:
+        scale_in = op.parameter([tokens, inp], F16, name=f"{name}_in")
+        params.append(scale_in)
+        x = op.multiply(x, scale_in)  # carries int4's 1/8 too
     if bits == 8:
         codes = op.parameter([out, inp], np.uint8, name=f"{name}_codes")
         scales = op.parameter([out, 1], F16, name=f"{name}_scales")
@@ -103,7 +119,8 @@ def _qlinear(x, tokens, shape, bits, group, name, params):
     v = op.convert(codes, "f16")
     high = op.floor(op.add(op.multiply(v, _scalar(1 / 16)), _scalar(-8.0)))
     low = op.add(v, op.add(op.multiply(high, _scalar(-16.0)), _scalar(-136.0)))
-    x = op.multiply(x, _scalar(1 / 8))  # keeps every partial sum below sum|x|; the scales carry the 8
+    if name not in INPUT_SCALED:
+        x = op.multiply(x, _scalar(1 / 8))  # keeps every partial sum below sum|x|; the scales carry the 8
     xg = op.transpose(op.reshape(x, _i64(tokens, 2 * groups, group), False), _i64(1, 0, 2))
     x_low, x_high = op.split(xg, _axis(0), 2).outputs()  # [groups, tokens, group] each
     s_low, s_high = op.split(op.reshape(scales, _i64(2 * groups, 1, out), False), _axis(0), 2).outputs()
@@ -116,20 +133,23 @@ def _qlinear(x, tokens, shape, bits, group, name, params):
 def build_layer_graph(config, bits, group, block, max_len):
     """One transformer layer over a block of `block` tokens, weights as inputs.
 
-    Inputs:  h [block, hidden]; cos, sin [block, heads + 2*kv_heads, head_dim];
+    Inputs:  h [block, hidden]; cos, sin [block, heads + kv_heads, head_dim] (with
+             the query/key gains folded in for models that normalize those heads);
              mask [1, block * heads/kv_heads, max_len + block], rows ordered
              (token, head within its KV group); past_k, past_v [kv_heads, max_len,
-             head_dim]; {matmul}_codes, _scales and _unscale for qkv, o, gate_up, down.
+             head_dim]; {matmul}_codes, _scales and _unscale for qkv, o, gate_up, down,
+             and qkv_in and gate_up_in [block, hidden]; and the layer's vectors, tiled to
+             `block` rows: qkv_bias, post_attn, post_mlp.
     Outputs: h_out [block, hidden]; kv [2, kv_heads, block, head_dim].
     """
     c, S, T = config, block, max_len
-    hidden, d, kvh, heads = c.hidden, c.head_dim, c.kv_heads, c.heads
-    rep, rows = heads // kvh, heads + 2 * kvh
+    hidden, d, kvh = c.hidden, c.head_dim, c.kv_heads
+    rep, qk_rows = c.heads // kvh, c.heads + kvh
     shapes = matmul_shapes(c)
 
     h = op.parameter([S, hidden], F16, name="h")
-    cos = op.parameter([S, rows, d], F16, name="cos")
-    sin = op.parameter([S, rows, d], F16, name="sin")
+    cos = op.parameter([S, qk_rows, d], F16, name="cos")
+    sin = op.parameter([S, qk_rows, d], F16, name="sin")
     mask = op.parameter([1, S * rep, T + S], F16, name="mask")
     past_k = op.parameter([kvh, T, d], F16, name="past_k")
     past_v = op.parameter([kvh, T, d], F16, name="past_v")
@@ -138,43 +158,60 @@ def build_layer_graph(config, bits, group, block, max_len):
     def linear(x, name):
         return _qlinear(x, S, shapes[name], bits, group, name, params)
 
-    qkv = op.reshape(linear(_rms_norm(h, hidden, c.eps, rows=S), "qkv"), _i64(S, rows, d), False)
-    qkv = op.add(op.multiply(qkv, cos), op.multiply(op.matmul(qkv, graph._const(_rotate_half_matrix(d)), False, False), sin))
-    q, k, v = op.variadic_split(qkv, _i64(1), _i64(heads, kvh, kvh)).outputs()
-    q = op.reshape(op.transpose(op.reshape(q, _i64(S, kvh, rep, d), False), _i64(1, 0, 2, 3)), _i64(kvh, S * rep, d), False)
-    k = op.transpose(k, _i64(1, 0, 2))  # [kvh, S, d]
-    v = op.transpose(v, _i64(1, 0, 2))
-    scores = op.add(op.matmul(q, op.concat([past_k, k], 1), False, True), mask)
-    attn = op.matmul(op.softmax(scores, 2), op.concat([past_v, v], 1), False, False)  # [kvh, S*rep, d]
-    attn = op.reshape(op.transpose(op.reshape(attn, _i64(kvh, S, rep, d), False), _i64(1, 0, 2, 3)), _i64(S, heads * d), False)
-    h1 = op.add(h, linear(attn, "o"))
+    def vector(name):
+        if name == "qk_gain":
+            return None  # folded into cos and sin
+        width = shapes["qkv"][0] if name == "qkv_bias" else hidden
+        node = op.parameter([S, width], F16, name=name)
+        params.append(node)
+        return node
 
-    gate, up = op.split(linear(_rms_norm(h1, hidden, c.eps, rows=S), "gate_up"), _axis(1), 2).outputs()
-    h2 = op.add(h1, linear(op.multiply(op.multiply(gate, op.sigmoid(gate)), up), "down"))
-
+    h_out, k, v = graph.transformer_layer(c, h, S, linear, vector, cos, sin, mask, past_k, past_v)
     kv = op.concat([op.reshape(k, _i64(1, kvh, S, d), False), op.reshape(v, _i64(1, kvh, S, d), False)], 0)
-    h2.output(0).get_tensor().set_names({"h_out"})
+    h_out.output(0).get_tensor().set_names({"h_out"})
     kv.output(0).get_tensor().set_names({"kv"})
-    return ov.Model([h2, kv], params, "llama_layer_block")
+    return ov.Model([h_out, kv], params, "layer_block")
 
 
-def block_inputs(config, inv_freq, start, block, max_len):
-    """cos, sin and mask for a block whose first token sits at `start`."""
-    c = config
-    rep, rows, rotated = c.heads // c.kv_heads, c.heads + 2 * c.kv_heads, c.heads + c.kv_heads
-    cos = np.ones((block, rows, c.head_dim), F16)  # V rows stay cos=1, sin=0
-    sin = np.zeros((block, rows, c.head_dim), F16)
-    for s in range(block):
-        cos[s, :rotated], sin[s, :rotated] = rope_cos_sin(start + s, inv_freq)
+def block_rope(config, tables, vectors, start, block):
+    """cos, sin [layers, block, heads + kv_heads, head_dim] for a block whose first
+    token sits at `start`: each layer's RoPE table (cos 1, sin 0 where it has none),
+    times the query/key gains of models that normalize those heads. A gain g
+    folds in exactly: rope(g * x) = x * (g * cos) + rotate_half(x) * (g[swapped halves] * sin)."""
+    c, d = config, config.head_dim
+    qk_rows = c.heads + c.kv_heads
+    per_table = {}
+    cos = np.empty((c.layers, block, qk_rows, d), np.float32)
+    sin = np.empty_like(cos)
+    swap = np.arange(d)
+    half = c.rope_dim // 2
+    swap[:c.rope_dim] = np.concatenate([np.arange(half, c.rope_dim), np.arange(half)])
+    for i in range(c.layers):
+        table = layer_table(c, tables, i)
+        key = id(table)
+        if key not in per_table:
+            rows = [rope_cos_sin(start + s, table, d) for s in range(block)]
+            per_table[key] = (np.stack([r[0] for r in rows])[:, None], np.stack([r[1] for r in rows])[:, None])
+        cos[i], sin[i] = per_table[key]
+        if c.qk_norm:
+            gain = np.concatenate([np.tile(vectors[f"l{i}_q_gain"], (c.heads, 1)),
+                                   np.tile(vectors[f"l{i}_k_gain"], (c.kv_heads, 1))])
+            cos[i] *= gain
+            sin[i] *= gain[:, swap]
+    return cos.astype(F16), sin.astype(F16)
+
+
+def block_mask(config, start, block, max_len):
+    """The additive mask for a block whose first token sits at `start`."""
     mask = np.full((block, max_len + block), MASK_VALUE, F16)
     mask[:, :start] = 0  # every token sees the cached past
     mask[:, max_len:] = np.where(np.tril(np.ones((block, block), bool)), 0, MASK_VALUE)  # and the block causally
-    return cos, sin, np.repeat(mask, rep, axis=0)[None]
+    return np.repeat(mask, config.heads // config.kv_heads, axis=0)[None]
 
 
 def _cache_key(model_dir, config, *extra):
     key = hashlib.sha256()
-    for module in (calibrate, cpu, graph, quant, weights_module):
+    for module in (calibrate, chat, cpu, graph, quant, weights_module):
         key.update(Path(module.__file__).read_bytes())
     key.update(Path(__file__).read_bytes())
     key.update(repr((config,) + extra).encode())
@@ -193,91 +230,129 @@ class StreamedLlama:
     """
 
     def __init__(self, model_dir, max_len=256, weight_format="int4", block=8, device="MYRIAD", log=print,
-                 profile=False):
+                 profile=False, qat=False):
         self.config, weights = load_model(model_dir)
         c = self.config
+        c.check_context(max_len)
         self.max_len, self.block, self.device, self.weight_format = max_len, block, device, weight_format
         self.profile, self.on_layer, self.last_pass = profile, None, {}
         bits, group = parse_format(weight_format)
         if bits == 8 and group:
             raise ValueError("streamed int8 is per output channel: use 'int8'")
+        qat = qat and bits == 4  # trained for 4 bits; int8 is fine grained enough either way
+        grid, splits = ("q4_0", (0.0,)) if qat else ("search", quant.GAIN_SPLITS)
         self.core = ov.Core()
         start = time.perf_counter()
 
         linears = linear_weights(c, weights, np.float32)
-        self.embed = weights["model.embed_tokens.weight"]
+        self.embed = weights["embed_tokens.weight"]
         self.lm_head = linears.pop("lm_head")  # float32 on the host
 
-        packed_path = BLOB_DIR / f"weights-{weight_format}-{_cache_key(model_dir, c, bits, group)}.npz"
+        packed_path = BLOB_DIR / f"weights-{weight_format}-{_cache_key(model_dir, c, bits, group, qat)}.npz"
         if packed_path.exists():
-            log(f"loading packed weights {packed_path.name}")
+            log("loading the quantized weights from the cache")
             stored = np.load(packed_path)
             self.layers = [{k: stored[f"{i}.{k}"] for k in self._input_names()} for i in range(c.layers)]
+            c = self.config = replace(c, residual_scale=float(stored["residual_scale"]))
         else:
             log("measuring each matmul's output range on the CPU reference (first run only)")
-            tokenizer = Tokenizer.from_file(str(Path(model_dir) / "tokenizer.json"))
-            ranges = calibrate.output_ranges(c, weights, tokenizer, max_len, dict(linears, lm_head=self.lm_head))
-            log(f"quantizing {c.layers} layers to {weight_format} (first run only)")
+            tokenizer, template = chat.load_chat(model_dir)
+            ranges = calibrate.output_ranges(c, weights, tokenizer, template, max_len,
+                                             dict(linears, lm_head=self.lm_head))
+            c = self.config = calibrate.apply_residual_scale(c, ranges, linears)
+            if c.residual_scale != 1:
+                log(f"carrying the residual stream divided by {c.residual_scale:g} to keep it inside FP16")
+            log(f"quantizing {c.layers} layers to {weight_format}"
+                + (" on the Q4_0 grid it was trained for" if qat else "") + " (first run only)")
             self.layers = []
             for i in range(c.layers):
-                layer = {}
+                layer, raw, gains = {}, layer_linears(c, weights, i, fold_gains=False), input_gains(c, weights, i)
                 for name in MATMULS:
                     weight = linears.pop(f"l{i}_{name}")
+                    if name in INPUT_SCALED:
+                        weight, scale_in = split_gain(raw[name], gains[name], ranges[f"l{i}_{name}_in"],
+                                                      bits, group or weight.shape[1], grid, splits)
+                        layer[f"{name}_in"] = (scale_in / (8 if bits == 4 else 1)).astype(F16)
                     shift = calibrate.output_shift(ranges[f"l{i}_{name}"])
                     layer[f"{name}_codes"], layer[f"{name}_scales"], layer[f"{name}_unscale"] = pack_matmul(
-                        weight, bits, group or weight.shape[1], shift)
+                        weight, bits, group or weight.shape[1], shift, grid)
                 self.layers.append(layer)
             BLOB_DIR.mkdir(exist_ok=True)
-            np.savez(packed_path, **{f"{i}.{k}": a for i, layer in enumerate(self.layers) for k, a in layer.items()})
+            np.savez(packed_path, residual_scale=np.float32(c.residual_scale),
+                     **{f"{i}.{k}": a for i, layer in enumerate(self.layers) for k, a in layer.items()})
+        self.vectors = layer_vectors(c, weights)  # with the residual scale
         del linears, weights
 
         options = device_options(device, profile)
         blob = BLOB_DIR / f"layer-{device.lower()}-{weight_format}-b{block}-ctx{max_len}-{_cache_key(model_dir, c, bits, group, block, max_len)}.blob"
-        if blob.exists():
-            log(f"loading compiled layer graph {blob.name}")
+        if blob.exists() and not profile:  # an imported blob reports no per-stage times
+            log("loading the compiled layer graph from the cache")
             compiled = self.core.import_model(blob.read_bytes(), device, options)
         else:
-            log(f"compiling the layer graph for {device} (first run only)")
+            log(f"compiling the layer graph for {device}")  # about 2 s
             compiled = self.core.compile_model(build_layer_graph(c, bits, group, block, max_len), device, options)
-            blob.write_bytes(export_blob(compiled))
+            if not blob.exists():
+                blob.write_bytes(export_blob(compiled))
         self.load_seconds = time.perf_counter() - start
         self.request = compiled.create_infer_request()
 
-        self.inv_freq = rope_inv_freq(c)
+        self.tables = rope_tables(c)
         cache_shape = (c.layers, c.kv_heads, max_len, c.head_dim)
         self.k_cache = np.zeros(cache_shape, F16)
         self.v_cache = np.zeros(cache_shape, F16)
         self.h = np.zeros((block, c.hidden), F16)
-        rows = c.heads + 2 * c.kv_heads
-        self.cos = np.ones((block, rows, c.head_dim), F16)
-        self.sin = np.zeros((block, rows, c.head_dim), F16)
+        self.cos = np.ones((c.layers, block, c.heads + c.kv_heads, c.head_dim), F16)
+        self.sin = np.zeros_like(self.cos)
         self.mask = np.zeros((1, block * c.heads // c.kv_heads, max_len + block), F16)
-        for name in ("h", "cos", "sin", "mask"):
+        for name in ("h", "mask"):
             self.request.set_tensor(name, ov.Tensor(getattr(self, name), shared_memory=True))
-        self._tensors = [  # bound per layer without copying
-            {k: ov.Tensor(a, shared_memory=True) for k, a in dict(layer, past_k=self.k_cache[i], past_v=self.v_cache[i]).items()}
-            for i, layer in enumerate(self.layers)
-        ]
-        self.weight_bytes_per_pass = sum(a.nbytes for layer in self.layers for a in layer.values())
-        per_layer = sum(t.data.nbytes for t in (self.request.get_tensor(n) for n in ("h", "cos", "sin", "mask")))
-        per_layer += 2 * self.k_cache[0].nbytes + self.h.nbytes + 2 * c.kv_heads * block * c.head_dim * 2  # + outputs
+        # Bound per layer without copying. OpenVINO 2022.3's Tensor keeps no reference to
+        # the array it shares, so self._bound keeps every array alive as long as its tensor.
+        self._bound, self._tensors = [], []
+        for i, layer in enumerate(self.layers):
+            bound = dict(layer, past_k=self.k_cache[i], past_v=self.v_cache[i], cos=self.cos[i], sin=self.sin[i])
+            bound.update({f"{name}_in": np.tile(layer[f"{name}_in"], (block, 1)) for name in INPUT_SCALED})
+            bound.update(tiled_vectors(c, self.vectors, i, block))
+            bound.pop("qk_gain", None)  # folded into cos and sin
+            self._bound.append(bound)
+            self._tensors.append({k: ov.Tensor(a, shared_memory=True) for k, a in bound.items()})
+        weight_names = [n for n in self._input_names() if not n.endswith("_in")]
+        self.weight_bytes_per_pass = sum(layer[n].nbytes for layer in self.layers for n in weight_names)
+        per_layer = sum(a.nbytes for name, a in self._bound[0].items() if name not in weight_names)
+        per_layer += self.h.nbytes + self.mask.nbytes + self.h.nbytes + 2 * c.kv_heads * block * c.head_dim * 2  # + outputs
         self.usb_bytes_per_step = self.weight_bytes_per_pass + c.layers * per_layer
+
+    def effective_linears(self):
+        """The float32 weights the device multiplies by, with each {matmul}_in folded
+        back in, plus lm_head: a CpuLlama(self.config, weights, ..., these) computes
+        what the stick should, up to FP16 arithmetic."""
+        bits, _ = parse_format(self.weight_format)
+        linears = {"lm_head": self.lm_head}
+        for i, layer in enumerate(self.layers):
+            for name in MATMULS:
+                weight = unpack_matmul(layer[f"{name}_codes"], layer[f"{name}_scales"], layer[f"{name}_unscale"], bits)
+                if name in INPUT_SCALED:
+                    weight = weight * (layer[f"{name}_in"].astype(np.float32) * (8 if bits == 4 else 1))
+                linears[f"l{i}_{name}"] = weight
+        return linears
 
     @staticmethod
     def _input_names():
-        return [f"{name}_{part}" for name in MATMULS for part in ("codes", "scales", "unscale")]
+        return [f"{name}_{part}" for name in MATMULS for part in ("codes", "scales", "unscale")] + [
+            f"{name}_in" for name in INPUT_SCALED]
 
-    def run(self, tokens, start):
+    def run(self, tokens, start, all_logits=False):
         """Run up to `block` tokens at positions start, start+1, ...; return the
-        float32 logits after the last one."""
+        float32 logits after the last one, or with `all_logits` after each [n, vocab]."""
         c, n = self.config, len(tokens)
         if not 0 < n <= self.block:
             raise ValueError(f"run takes 1 to {self.block} tokens, got {n}")
         if start + n > self.max_len:
             raise ValueError(f"positions up to {start + n - 1} are past max_len {self.max_len}")
-        self.cos[:], self.sin[:], self.mask[:] = block_inputs(c, self.inv_freq, start, self.block, self.max_len)
+        self.cos[:], self.sin[:] = block_rope(c, self.tables, self.vectors, start, self.block)
+        self.mask[:] = block_mask(c, start, self.block, self.max_len)
         self.h[:] = 0
-        self.h[:n] = self.embed[tokens]
+        self.h[:n] = self.embed[tokens] / np.float32(c.residual_scale)
         pass_start, layer_seconds, stages, device_seconds = time.perf_counter(), [], {}, 0.0
         for i, tensors in enumerate(self._tensors):
             layer_start = time.perf_counter()
@@ -293,8 +368,11 @@ class StreamedLlama:
             self.k_cache[i, :, start:start + n] = kv[0, :, :n]
             self.v_cache[i, :, start:start + n] = kv[1, :, :n]
             self.h[:] = self.request.get_tensor("h_out").data
-        last = self.h[n - 1].astype(np.float32)
-        logits = self.lm_head @ (last / np.sqrt(np.mean(last * last) + c.eps))
+        rows = self.h[:n] if all_logits else self.h[n - 1:n]
+        rows = rows.astype(np.float32)
+        rows = rows / np.sqrt(np.mean(rows * rows, axis=1, keepdims=True) + c.residual_eps)
+        logits = cpu.softcap(rows @ self.lm_head.T, c.final_softcap)
+        logits = logits if all_logits else logits[0]
         self.last_pass = {
             "seconds": time.perf_counter() - pass_start, "tokens": n, "usb_bytes": self.usb_bytes_per_step,
             "layer_seconds": layer_seconds, "device_seconds": device_seconds if self.profile else None,

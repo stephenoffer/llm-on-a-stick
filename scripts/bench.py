@@ -42,14 +42,14 @@ def resident(model_dir, contexts):
         gc.collect()
 
 
-def streamed(model_dir, context, formats, blocks):
+def streamed(model_dir, context, formats, blocks, qat=False):
     from stickllm.stream import StreamedLlama
 
     print(f"{'weights':>8} {'block':>6} {'s/token':>8} {'prompt tok/s':>13} {'USB MB/pass':>12} {'MB/s':>6} {'VPU °C':>7}")
     for weight_format in formats:
         for block in blocks:
             engine = StreamedLlama(model_dir, max_len=context, weight_format=weight_format, block=block,
-                                   log=lambda message: None)
+                                   log=lambda message: None, qat=qat)
             decode = time_steps(engine, 4)
             start = time.perf_counter()
             engine.run(list(range(100, 100 + block)), 0)
@@ -71,7 +71,8 @@ def main():
     args = parser.parse_args()
     model_dir = download(args.model)
     if MODELS[args.model]["streamed"]:
-        streamed(model_dir, args.context, args.weights.split(","), [int(b) for b in args.blocks.split(",")])
+        streamed(model_dir, args.context, args.weights.split(","), [int(b) for b in args.blocks.split(",")],
+                 MODELS[args.model].get("qat", False))
     else:
         resident(model_dir, [int(c) for c in args.contexts.split(",")])
 

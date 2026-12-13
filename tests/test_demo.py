@@ -83,6 +83,8 @@ def test_bad_requests_are_rejected(server, cookie):
         ("/api/load", {"model": "smollm2-135m", "device": "GPU"}),
         ("/api/load", {"model": "smollm2-135m", "device": "numpy", "context": 100000}),
         ("/api/load", {"model": "smollm2-135m", "device": "numpy", "weights": "int3"}),
+        ("/api/load", {"model": "qwen3-4b", "device": "numpy", "drafter": "oracle"}),
+        ("/api/load", {"model": "smollm2-135m", "device": "numpy", "drafter": "model"}),  # it has no draft model
         ("/api/ask", {"text": ""}),
         ("/api/ask", {"text": "hi", "temperature": 9}),
     ]
@@ -148,7 +150,22 @@ def test_chat_turn_on_the_reference(server, cookie):
     pieces = []
     while (event := events.until("token")):
         pieces.append(event["text"])
+        assert event["text"] == "".join(piece for piece, _ in event["pieces"])
         if "Paris" in "".join(pieces) or len(pieces) == 12:
             break
     assert "Paris" in "".join(pieces)
     events.conn.close()
+
+
+def test_has_weights_needs_every_shard(tmp_path):
+    from stickllm.demo import has_weights
+
+    assert not has_weights(None)
+    (tmp_path / "config.json").write_text("{}")
+    assert not has_weights(tmp_path)  # config and tokenizer only, as a template check leaves it
+    (tmp_path / "model-1.safetensors").write_bytes(b"")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"a": "model-1.safetensors", "b": "model-2.safetensors"}}))
+    assert not has_weights(tmp_path)
+    (tmp_path / "model-2.safetensors").write_bytes(b"")
+    assert has_weights(tmp_path)

@@ -1,13 +1,14 @@
 [project]
 name = "stickllm"
 version = "0.1.0"
-description = "SmolLM2-135M chatting live on an Intel Neural Compute Stick 2 (Myriad X), via a patched OpenVINO 2022.3 built for Apple Silicon"
+description = "Small LLMs (Llama, Qwen, Gemma, Phi, Granite, SmolLM) chatting live on an Intel Neural Compute Stick 2 (Myriad X), via a patched OpenVINO 2022.3 built for Apple Silicon"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.8,<3.11"  # the last OpenVINO with a MYRIAD plugin (2022.3) supports up to 3.10
 dependencies = [
     "numpy>=1.16.6,<1.25",  # OpenVINO 2022.3's own pin
     "tokenizers",
+    "jinja2>=3.1",  # renders each model's own chat template, sandboxed as transformers does
     "huggingface_hub",
     "rich",
 ]

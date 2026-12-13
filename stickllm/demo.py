@@ -31,14 +31,15 @@ from http import cookies
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import numpy as np
 from huggingface_hub.errors import LocalEntryNotFoundError
-from tokenizers import Tokenizer
 
-from .chat import Conversation
+from .chat import Conversation, load_chat
 from .graph import ov
-from .models import ARENA_SNAPSHOT, DEVICE_LABELS, MODELS, download, load_engine
+from .models import ARENA_SNAPSHOT, DEVICE_LABELS, DRAFTERS, MODELS, download, load_drafter, load_engine
 from .quant import parse_format
-from .weights import Checkpoint, LlamaConfig
+from .stream import MATMULS
+from .weights import Checkpoint, ModelConfig
 
 PAGE = Path(__file__).with_name("demo.html")
 CONTEXTS = (128, 256, 512, 1024)
@@ -75,21 +76,82 @@ class Hub:
             self._clients.remove(client)
 
 
+def features(config, qat=False):
+    """How a model departs from a plain Llama layer, in words, for the page."""
+    c, notes = config, []
+    if qat:
+        notes.append("trained for 4-bit weights (QAT), quantized on its Q4_0 grid")
+    if c.kv_heads < c.heads:
+        notes.append(f"{c.heads} query heads share {c.kv_heads} key/value heads")
+    notes.append("GELU-gated MLP" if c.activation == "gelu_tanh" else "SiLU-gated MLP")
+    if c.qkv_bias:
+        notes.append("biases on Q, K and V")
+    if c.qk_norm:
+        notes.append("RMSNorm on every query and key head")
+    if c.post_norms:
+        notes.append("extra norms after attention and the MLP")
+    if c.attn_softcap:
+        notes.append(f"scores soft-capped at {c.attn_softcap:g}, logits at {c.final_softcap:g}")
+    if c.rotary_dim:
+        notes.append(f"RoPE turns {c.rotary_dim} of {c.head_dim} head dims")
+    kind = dict(c.rope_scaling).get("rope_type")
+    if kind:
+        notes.append({"llama3": "Llama 3 RoPE scaling", "linear": "linear RoPE scaling",
+                      "longrope": "LongRoPE (short factors)"}[kind])
+    if c.rope_local_theta:
+        notes.append(f"{sum(1 for k in c.layer_rope if k == 1)} local layers with their own RoPE")
+    if c.layer_rope and -1 in c.layer_rope:
+        notes.append(f"no RoPE on {c.layer_rope.count(-1)} layers")
+    if c.sliding_window:
+        notes.append(f"{c.sliding_window}-token attention window")
+    if c.embedding_multiplier != 1.0 and not c.post_norms:
+        notes.append("Granite's four multipliers, folded into the weights")
+    return notes
+
+
+def has_weights(model_dir):
+    """Whether every safetensors shard of the checkpoint at model_dir is on disk."""
+    if model_dir is None or not (model_dir / "config.json").exists():
+        return False
+    index = model_dir / "model.safetensors.index.json"
+    if index.exists():
+        return all((model_dir / shard).exists() for shard in set(json.loads(index.read_text())["weight_map"].values()))
+    return (model_dir / "model.safetensors").exists()
+
+
 def model_cards():
-    """What the page shows for each model; size and depth once it is downloaded."""
+    """What the page shows for each model; its shape and size once it is downloaded."""
     cards = []
     for key, model in MODELS.items():
-        card = {"key": key, "name": model["name"], "streamed": model["streamed"], "arena": model["arena"]}
+        card = {"key": key, **{k: model[k] for k in ("name", "family", "params", "streamed", "arena", "draft")}}
         try:
             model_dir = Path(download(key, local_only=True))
         except LocalEntryNotFoundError:
+            model_dir = None
+        if not has_weights(model_dir):  # a snapshot may hold only the config and tokenizer
             card["downloaded"] = False
         else:
-            config = LlamaConfig.from_json(model_dir / "config.json")
-            params = Checkpoint(sorted(model_dir.glob("*.safetensors"))).parameter_count
-            card.update(downloaded=True, params=params, layers=config.layers)
+            config = ModelConfig.from_json(model_dir / "config.json")
+            shards = sorted(model_dir.glob("*.safetensors"))
+            card.update(downloaded=True, params=Checkpoint(shards, config.prefix).parameter_count / 1e9,
+                        disk_bytes=sum(p.stat().st_size for p in shards), layers=config.layers,
+                        hidden=config.hidden, heads=config.heads, kv_heads=config.kv_heads, vocab=config.vocab,
+                        features=features(config, model.get("qat", False)))
         cards.append(card)
     return cards
+
+
+def matmul_map(engine, streamed):
+    """Per layer and matmul: on resident models, which engine runs it ("NCE" or
+    "SHAVE"); on streamed ones, the k of its 2**k output shift (calibrate.output_shift)."""
+    if streamed:
+        return {"kind": "shift", "columns": list(MATMULS),
+                "rows": [[int(round(-np.log2(float(layer[f"{m}_unscale"][0])))) for m in MATMULS]
+                         for layer in engine.layers]}
+    off = set(engine.shave_matmuls)
+    return {"kind": "route", "columns": list(MATMULS),
+            "rows": [["SHAVE" if f"l{i}_{m}" in off else "NCE" for m in MATMULS] for i in range(engine.config.layers)],
+            "lm_head": "SHAVE" if "lm_head" in off else "NCE"}
 
 
 def resident_weight_bytes(config):
@@ -110,7 +172,7 @@ class Worker(threading.Thread):
         self.hub = hub
         self.commands = queue.Queue()
         self.stop_generating = threading.Event()
-        self.engine = self.conversation = self.loaded = None
+        self.engine = self.conversation = self.loaded = self.tokenizer = None
         self.devices = ["numpy"]
         self.cards = model_cards()
         self.busy = "idle"
@@ -144,7 +206,7 @@ class Worker(threading.Thread):
     def publish_state(self):
         self.hub.publish("state", models=self.cards, loaded=self.loaded, busy=self.busy,
                          devices=[{"id": d, "label": DEVICE_LABELS[d]} for d in self.devices],
-                         arena_snapshot=ARENA_SNAPSHOT, contexts=CONTEXTS, blocks=BLOCKS)
+                         arena_snapshot=ARENA_SNAPSHOT, contexts=CONTEXTS, blocks=BLOCKS, drafters=DRAFTERS)
 
     def rescan(self):
         """Look for the stick again (after plugging it in), unless a model is using it."""
@@ -157,7 +219,7 @@ class Worker(threading.Thread):
         self.engine = self.conversation = self.loaded = None
         gc.collect()  # closes the stick before the next model opens it
 
-    def load(self, model, device, weights, context, block):
+    def load(self, model, device, weights, context, block, drafter):
         self.release()
         self.publish_state()
         self.set_busy("loading")
@@ -172,19 +234,31 @@ class Worker(threading.Thread):
         streamed = MODELS[model]["streamed"] and device != "numpy"
         if streamed:
             engine.on_layer = lambda index, seconds: self.hub.publish("layer", index=index, seconds=seconds)
-        info = {"model": model, "name": MODELS[model]["name"], "device": device, "context": context,
-                "device_label": DEVICE_LABELS[device], "layers": engine.config.layers,
-                "kind": "reference" if device == "numpy" else "streamed" if streamed else "resident"}
+        guesser = load_drafter(model, drafter, context) if streamed else None
+        if guesser is not None and drafter == "model":
+            log(f"draft model {guesser.name} loaded on the host CPU")
+        c = engine.config
+        info = {"model": model, "name": MODELS[model]["name"], "family": MODELS[model]["family"], "device": device,
+                "context": context, "device_label": DEVICE_LABELS[device], "layers": c.layers,
+                "kind": "reference" if device == "numpy" else "streamed" if streamed else "resident",
+                "features": features(c, MODELS[model].get("qat", False)), "drafter": guesser.name if guesser else None,
+                "guesses": drafter if guesser else "off",
+                "shape": {"hidden": c.hidden, "heads": c.heads, "kv_heads": c.kv_heads, "head_dim": c.head_dim,
+                          "ffn": c.ffn, "vocab": c.vocab}}
         if device != "numpy":
             info.update(device_name=engine.core.get_property(device, "FULL_DEVICE_NAME"),
                         load_seconds=engine.load_seconds, usb_bytes=engine.usb_bytes_per_step)
         if streamed:
-            info.update(weights=weights, block=block, weight_bytes=engine.weight_bytes_per_pass)
+            info.update(weights=weights, block=block, weight_bytes=engine.weight_bytes_per_pass,
+                        matmuls=matmul_map(engine, True))
         elif device != "numpy":
             info.update(weight_bytes=resident_weight_bytes(engine.config), shave_matmuls=engine.shave_matmuls,
-                        total_matmuls=engine.total_matmuls)
-        tokenizer = Tokenizer.from_file(str(Path(model_dir) / "tokenizer.json"))
-        self.engine, self.conversation, self.loaded = engine, Conversation(engine, tokenizer), info
+                        total_matmuls=engine.total_matmuls, matmuls=matmul_map(engine, False))
+        tokenizer, template = load_chat(model_dir)
+        self.tokenizer = tokenizer
+        self.engine, self.loaded = engine, info
+        self.conversation = Conversation(engine, tokenizer, template, drafter=guesser)
+        self.cards = model_cards()  # it is downloaded now
         log("ready")
         self.set_busy("idle")
 
@@ -202,15 +276,18 @@ class Worker(threading.Thread):
                 done, total, seconds = data
                 self.publish_pass("prefill", seconds, done=done, total=total)
             else:
-                piece, seconds = data
-                pieces += 1
-                self.hub.publish("token", text=piece)
-                self.publish_pass("decode", seconds)
+                piece, seconds, detail = data
+                pieces += detail["tokens"]
+                guesses = [self.tokenizer.decode([t]) for t in detail.get("guesses", [])]
+                self.hub.publish("token", text=piece, pieces=detail["pieces"], guesses=guesses,
+                                 kept=detail.get("kept", 0))
+                self.publish_pass("decode", seconds, emitted=detail["tokens"],
+                                  speculation=self.conversation.speculation)
             if self.stop_generating.is_set():
                 events.close()
                 break
-        self.hub.publish("turn", pieces=pieces, seconds=time.perf_counter() - start,
-                         stopped=self.stop_generating.is_set())
+        self.hub.publish("turn", tokens=pieces, seconds=time.perf_counter() - start,
+                         stopped=self.stop_generating.is_set(), speculation=self.conversation.speculation)
         self.set_busy("idle")
 
     def reset(self):
@@ -250,8 +327,13 @@ def parse_load(body, devices):
     context, block = int(body.get("context", 256)), int(body.get("block", 8))
     if context not in CONTEXTS or block not in BLOCKS:
         raise ValueError(f"context must be one of {CONTEXTS} and block one of {BLOCKS}")
+    drafter = body.get("drafter", "off")
+    if drafter not in DRAFTERS:
+        raise ValueError(f"drafter must be one of {DRAFTERS}")
+    if drafter == "model" and not MODELS[body["model"]]["draft"]:
+        raise ValueError(f"{MODELS[body['model']]['name']} has no draft model")
     return {"model": body["model"], "device": body["device"], "weights": weights, "context": context,
-            "block": block}
+            "block": block, "drafter": drafter}
 
 
 def parse_ask(body):

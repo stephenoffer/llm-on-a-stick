@@ -1,157 +1,201 @@
 # LLM on a Stick
 
-A chatbot running on a 2018 **Intel Neural Compute Stick 2**: SmolLM2-135M-Instruct
-runs all 30 transformer layers and the vocabulary projection on the stick's Movidius
-Myriad X VPU, in FP16. The host is an Apple Silicon Mac, a platform Intel never shipped
-NCS2 support for.
+Popular small language models running on a 2018 **Intel Neural Compute Stick 2**, from an
+Apple Silicon Mac, a platform Intel never shipped NCS2 support for. The stick's Movidius
+Myriad X VPU computes only in FP16 and holds 512 MB.
 
-The chat streams tokens with a live telemetry strip: the VPU die temperature (read from
-the stick's own sensor), decode speed, per-token latency, context fill, and the bytes
-that cross USB on each step.
+- **23 models from 8 families**: SmolLM2, SmolLM3, Gemma 2 and 3, Qwen2.5, Qwen3,
+  Llama 3.2, TinyLlama, Phi-3, 3.5 and 4 mini, and Granite 4.0 and 4.2. SmolLM2-135M fits
+  on the stick whole, in FP16. The rest stream int4 or int8 weights over USB one layer at
+  a time, up to Granite 4.2 3B and Gemma 3 4B, the two best-ranked models of 4B
+  parameters or fewer on LMArena's text leaderboard.
+- **Speculative decoding** fills the spare token slots of each pass with guesses, from
+  text already in the chat or from a smaller sibling model, and keeps the output
+  distribution exactly the model's own.
+- **`stickllm-demo`** opens a window to switch models and watch the hardware: per-pass
+  timing split by device stage and USB, a strip that lights each layer as its weights
+  stream through, guesses kept and missed, and the VPU's die temperature.
 
-It can also run models far too big for the stick's 512 MB by streaming their quantized
-weights over USB one layer at a time (see [Bigger models](#bigger-models-streaming-quantized-weights)):
-**Llama 3.2 1B Instruct**, the smallest model on the LMArena text leaderboard, and
-**Granite 4.2 3B**, the best-ranked model there with 3B parameters or fewer.
-
-`stickllm-demo` opens a window to switch between the three models and watch the hardware
-while they chat (see [The pop-up demo](#the-pop-up-demo)).
+![Gemma 3 1B on the stick in the demo, guessing ahead from the conversation](docs/demo.png)
 
 ## What it took
 
 Intel dropped the MYRIAD plugin after OpenVINO 2022.3 and never built it for macOS
-arm64. The stick also has no dynamic shapes and keeps no state between inferences, and
-it computes only in FP16. A straight port of the model runs, but every answer comes out
-as garbage. Five things had to change.
+arm64. The stick has no dynamic shapes, keeps no state between inferences, and computes
+only in FP16. A straight port of a model runs, but every answer comes out as garbage.
 
 1. **Build the runtime.** `scripts/build_openvino.sh` builds OpenVINO 2022.3.2 (the
    last release with MYRIAD) natively for arm64 macOS. The plugin, the XLink USB stack
-   and the Python bindings all build with stock sources against Homebrew's libusb; the
+   and the Python bindings all build from stock sources against Homebrew's libusb; the
    only build fix is telling CMake 4 to accept the 2022-era submodules. The stick's
    firmware still downloads from Intel's storage and matches the pinned SHA-256.
 
 2. **A static decode graph with the KV cache on the host.** `stickllm/graph.py` builds
-   one decode step directly with the OpenVINO opset API. The inputs are one token's
-   embedding, the RoPE rows, an attention mask and the whole KV cache (fixed at 256
-   slots). The outputs are the logits and that token's new K/V rows. The host keeps the
-   cache in FP16 numpy arrays that are bound to the infer request as shared memory, so
-   a step writes a few rows in place and calls `infer()`. RMSNorm gains and the
-   attention scale are folded into the weights, Q/K/V and gate/up are fused into single
-   matmuls, and RoPE's rotate-half is a constant 64x64 matmul. The stick runs MatMul,
-   MVN, Softmax, Sigmoid and reshapes, nothing else.
+   the transformer directly with the OpenVINO opset API. The host keeps the KV cache in
+   FP16 numpy arrays bound to the infer request as shared memory, so a step writes a few
+   rows in place and calls `infer()`. RMSNorm gains and the attention scale are folded
+   into the weights, Q/K/V and gate/up are fused into single matmuls, and RoPE's
+   rotate-half is a constant matmul. The stick runs MatMul, MVN, Softmax, Sigmoid and
+   reshapes, nothing else.
 
-3. **RMSNorm that survives the attention sink.** The first token of every chat
-   (`<|im_start|>`) is an attention sink: after layer 11 its residual stream reaches
-   about 26,000. Squaring that inside RMSNorm gives about 7e8, far past FP16's 65,504.
-   Dividing by `max|x|` first doesn't help either: the plugin rewrites `x / m` as
-   `x * (1/m)`, `1/26000` is an FP16 subnormal, and the VPU flushes subnormals to zero.
-   The fix is the Myriad's MVN kernel, which accumulates safely, applied to `[x, -x]`.
-   The mean of that is exactly zero, so MVN computes `x / sqrt(mean(x²) + eps)`, which
-   is RMSNorm.
+3. **RMSNorm that survives the attention sink.** The first token of every chat is an
+   attention sink: in SmolLM2 its residual stream reaches about 26,000. Squaring that
+   inside RMSNorm gives about 7e8, far past FP16's 65,504, and dividing by `max|x|` first
+   doesn't help: the plugin rewrites `x / m` as `x * (1/m)`, `1/26000` is an FP16
+   subnormal, and the VPU flushes subnormals to zero. The Myriad's MVN kernel
+   accumulates safely, and applied to `[x, -x]` (whose mean is exactly zero) it computes
+   `x / sqrt(mean(x²) + eps)`, which is RMSNorm.
 
-4. **Matmuls that saturate.** The plugin's `weights_analysis` pass scales every
-   hardware matmul's FP16 weights by `2^shift`, picked from the weights alone, and
-   divides the output back down afterwards. On the sink token, layer 11's
-   down-projection really outputs 25,936; scaled by 8 that saturates at 65,504 and
-   comes back as `65504 / 8 = 8188`. `stickllm/calibrate.py` reproduces the plugin's
-   shift formula, measures every matmul's output range with a float32 reference over a
-   few chats, and moves the layers that would overflow (3 of 121) to the SHAVE vector
-   cores through `MYRIAD_HW_BLACK_LIST`. The other 118 stay on the hardware engine.
+4. **Matmuls that saturate.** The plugin scales every hardware matmul's FP16 weights by
+   `2^shift`, picked from the weights alone, and divides the output back afterwards. On
+   the sink token, SmolLM2's layer-11 down projection really outputs 25,936; scaled by 8
+   it saturates and comes back as 8188. `stickllm/calibrate.py` reproduces the plugin's
+   shift formula, measures every matmul's output range on a float32 reference over a few
+   chats, and moves the matmuls that would overflow to the SHAVE vector cores through
+   `MYRIAD_HW_BLACK_LIST`.
 
 5. **A dead reset option.** If a process dies while holding the stick, the stick stays
    booted and every later open fails. OpenVINO 2022.3 registers
-   `MYRIAD_ENABLE_FORCE_RESET` but never passes it on: the executor is always built
-   with `false`. `patches/0001-myriad-honor-force-reset.patch` wires it through, and the
-   engine always sets it.
+   `MYRIAD_ENABLE_FORCE_RESET` but never passes it on.
+   `patches/0001-myriad-honor-force-reset.patch` wires it through.
 
-## Results
+6. **The compute engine loses precision on small inputs.** The Myriad's hardware matmul
+   engine gets worse as its inputs shrink: SmolLM2's layer-1 down projection is off by
+   0.7% at input RMS 4 and by 49% at RMS 0.1, against 0.02% on the SHAVE cores. A
+   transformer's matmul inputs are small (SiLU(gate)·up, attention averages, normalized
+   rows), so the o, gate_up and down projections run on SHAVE. A whole chat then tracks
+   the float32 reference at cosine 0.9998 instead of 0.95, at 140 ms per token instead
+   of 101.
 
-Measured on an M3 Pro, with the stick on a USB 3 hub.
+7. **Subnormal flushes in quantized matmuls.** Query rows carry the 1/√d attention
+   scale, so their int8 scales fell to 3e-5 and the flush zeroed whole rows. Each
+   streamed matmul's scales are stored times `2^k` and its output multiplied by `2^-k`
+   (exact), with k the largest that keeps its calibrated output range, with 4x headroom,
+   inside FP16. That took the streamed engine from cosine 0.67 to 0.9999 against the
+   reference.
 
-- **Speed:** about 80 ms per token (12 tokens/s) with a 64-slot cache. Compiling the
-  graph for the stick took 9 s.
-- **Accuracy:** before the fixes, the stick's logits had a cosine similarity of 0.83
-  with the float32 reference on the very first token and were unrelated by the second
-  (cosine down to -0.68). With both fixes, the first token's logits match at
-  cosine 0.99997 and the new K/V rows at 0.9996.
-- **Temperature:** the VPU die ran at 28-32 °C.
+8. **A residual stream past FP16.** Gemma 3 270M's residual stream reaches 103,000, so
+   the stick produced NaN from the first layer. The engines carry the stream divided by
+   a power of two (8 for that model) and divide every norm's epsilon that reads it by
+   the square of that, which makes the division exact: RMSNorm(x/s) with eps/s² equals
+   RMSNorm(x) with eps.
 
-Still to measure: a whole conversation compared position by position
-(`tests/test_stick.py`), and speed at 128-512 slots (`scripts/bench.py`). The stick's
-firmware hung during development and needs a replug before those can run.
+## Every popular small model
+
+`stickllm/weights.py` reads each family's config into one `ModelConfig`. The engines,
+the numpy reference and the chat loop work from that:
+
+| family | what differs from a Llama layer |
+|---|---|
+| Llama 3.2, TinyLlama, SmolLM2 | nothing (Llama 3 RoPE scaling for Llama 3.2) |
+| SmolLM3 | no RoPE on every fourth layer |
+| Granite 4.0 and 4.2 | four multipliers, folded into the weights; Granite 4.0's attention-only checkpoints keep their MLP under other names |
+| Qwen2.5 | biases on Q, K and V |
+| Qwen3 | RMSNorm on every query and key head |
+| Phi-3, 3.5 and 4 mini | fused QKV and gate/up weights; LongRoPE (3.5 and 4); RoPE on part of each head (4) |
+| Gemma 2 | (1+w) norms, norms after attention and the MLP, GELU, scaled embeddings, soft-capped scores and logits |
+| Gemma 3 | Gemma 2's traits plus query/key norms, local layers with their own RoPE, a 512-token window, and the vision-language checkpoint's layout for 4B |
+
+Query/key norm gains are folded into the RoPE tables on the host, since
+rope(g·x) = x·(g·cos) + rotate_half(x)·(g'·sin) with g' the gain's halves swapped.
+Chat formatting uses each model's own Jinja template in a sandbox, as transformers
+does.
+
+How the families are checked:
+
+- `tests/families.py` builds a tiny random checkpoint for each family with transformers.
+  The numpy reference matches transformers' float32 logits on all 10 (relative error
+  under 2e-4). Breaking any one trait (a soft-cap, local RoPE, LongRoPE, NoPE layers,
+  query/key norms, a multiplier) makes its test fail.
+- The streamed and resident engines track the reference with the same weights on those
+  checkpoints at cosine above 0.999, on the stick and on the CPU plugin.
+- Real checkpoints against transformers (`scripts/check_hf.py`): Qwen2.5 0.5B, Gemma 3
+  270M, Granite 4.0 350M and Qwen3 0.6B, largest relative logit difference 1.3e-5 or
+  less, same top token at every position.
+- Chat templates render exactly like `apply_chat_template` for 14 models, with and
+  without a system prompt.
+- Real models on the stick (`scripts/check_stick.py`, int4, a chat prompt plus 24 new
+  tokens). "Same weights" compares against the float32 reference using the dequantized
+  weights the stick receives, so the gap is the stick's FP16 arithmetic. "Float32
+  model" compares against the original, so it adds what quantization costs:
+
+| model | same weights: worst cosine, top-1 | float32 model: top-1 | seconds per pass |
+|---|---|---|---|
+| Qwen2.5 0.5B | 0.998, 98.5% | | 2.24 |
+| Granite 4.0 350M | 0.9999, 100% | | 1.65 |
+| Qwen3 0.6B | 0.9999, 98.0% | | 2.89 |
+| Gemma 3 270M (QAT) | 0.948, 89.6% | 70.8% | 0.75 |
+| Gemma 3 1B (QAT) | 0.995, 97.9% | 75.0% (mean cosine 0.983) | 4.21 |
 
 ## Bigger models: streaming quantized weights
 
-The stick has 512 MB of DRAM, shared by the firmware, working buffers and weights.
-SmolLM2-135M's 270 MB of FP16 weights fit; a model twice that size cannot. Nothing that
-small is on [LMArena's text leaderboard](https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset)
-(2026-11-22 snapshot, 427 models): the smallest ranked model is Llama 3.2 1B Instruct
-(rating 1054.6, rank 400), and the best-ranked with 3B parameters or fewer is IBM's
-Granite 4.2 3B (1292.6, rank 264). The two small models just above it, Gemma 3n E4B
-(1305.7) and Granite 4.2 8B (1318.5), hold 8B parameters each. Llama 3.2 1B's
-transformer alone is 2 GB in FP16; Granite 4.2 3B's is 6.3 GB.
-
-Things I tried or checked:
+SmolLM2-135M's 270 MB of FP16 weights fit in the stick's 512 MB; a model twice that size
+cannot. Things I tried:
 
 - **int8 constants in the blob don't save memory.** The plugin constant-folds a
-  `Convert` from u8 back to FP16 at compile time (an 8.4 MB FP16 layer and its u8
-  version both compile to 8.4 MB blobs). Marking the `Convert` as not foldable makes
-  the plugin's legacy constant pass fail instead. Keeping weights small on the device
-  would take deeper plugin surgery.
+  `Convert` from u8 back to FP16 at compile time. Marking it not foldable makes the
+  plugin's legacy constant pass fail instead.
 - **A custom SHAVE kernel** (a fused int4 matrix-vector product) would be fastest, but
-  the plugin's OpenCL compiler for the SHAVE cores (`movi-cltools`) is no longer on
-  Intel's dependency server.
+  the plugin's OpenCL compiler for the SHAVE cores is no longer on Intel's dependency
+  server.
 - **Streaming works with stock ops.** `stickllm/stream.py` compiles *one* transformer
-  layer with its weights as inputs, about 40 KB of blob, and runs it once per layer.
-  Each call uploads that layer's packed weights and KV cache. The SHAVE cores unpack
-  int4 exactly in FP16 (`high = floor(v/16 - 8)`, `low = v - 136 - 16·high`), multiply
-  each group of 32 inputs, scale and sum the groups. The embedding lookup and the vocab
-  projection stay on the host. A call carries a block of up to 8 tokens, so a prompt
-  costs one weight upload per 8 tokens instead of per token.
+  layer with its weights as inputs and runs it once per layer. Each call uploads that
+  layer's packed weights and its slice of the KV cache. The SHAVE cores unpack int4
+  exactly in FP16 (`high = floor(v/16 - 8)`, `low = v - 136 - 16·high`), multiply each
+  group of 32 inputs, scale and sum the groups. The embedding lookup and the vocab
+  projection stay on the host. A call carries a block of up to 8 tokens for the same
+  upload, which prompts and speculative decoding use.
 
-Two FP16 traps showed up while checking the graph against the float32 reference:
-scaling int8 rows *after* the matmul overflows (the unscaled sums reach 128·Σ|x|), and
-the CPU plugin's default f16 mode accumulates long dot products in FP16 (1.4% error on
-a 1536-wide matmul). The int8 path rebuilds real FP16 weights before multiplying, the
-int4 partial sums are kept below Σ|x| per group, and graph checks on the CPU plugin run
-in f32.
+On the stick, an int4 Llama 3.2 1B pass moves 547 MB and takes 5.6 s, the same for 1
+token or 8. USB carries 263 MB/s, about 2.1 s of it; the device's own stages take
+3.5 s, and unpacking int4 (Floor, Power, Convert: 2.3 s) costs more than the matmuls
+(0.6 s). OpenVINO's `<Receive-Tensor>` timers overlap (they add up to 10 s of a 5.6 s
+pass), so the profile leaves them out. int8 doubles the upload, and int8 Llama 3.2 1B
+doesn't compile for the stick at all, so int4 is the default.
 
-What the formats cost Llama 3.2 1B, measured with `scripts/quant_quality.py`. It
-teacher-forces the float32 model's own answers to 4 chats (192 scored positions):
+### Quantization that suits LLMs
 
-| weights | bits/weight | MB uploaded per pass | top-1 agreement | logit cosine | KL |
+- **Quantization-aware trained checkpoints.** Gemma 3 at plain int4 falls apart: its top
+  token matched the float32 model at 0% of positions for both 270M and 1B. Google's QAT
+  Gemma 3 checkpoints are trained for llama.cpp's Q4_0 format, so the Gemma 3 entries
+  load those (open copies on Hugging Face) and quantize their raw weights on exactly
+  that grid. Gemma 3 1B then agrees with its float32 model on 83% of positions on the
+  host and 75% on the stick.
+- **Norm gains split per matmul.** Folding an RMSNorm gain into the next matmul is free
+  at full precision, but a spiky gain (Gemma's reach 50) sets the quantization step for
+  its whole group of 32 inputs. `quant.split_gain` tries folding all, half or none of the
+  gain into each norm-fed matmul, and keeps whichever has the least output error
+  weighted by calibration activations. The rest becomes a per-channel scale on the
+  matmul's input, which replaces a scalar multiply the int4 path already did.
+- **Clipping search and refit.** At int4 each group tries 13 clipping levels and refits
+  its scale by least squares.
+
+What the formats cost, from `scripts/quant_quality.py` (the float32 model's own answers
+to 4 chats, 192 scored positions; measured before the gain split):
+
+| model | weights | MB per pass | top-1 agreement | logit cosine | KL |
 |---|---|---|---|---|---|
-| int8, per channel | 8.0 | 974 | 98.4% | 0.9988 | 0.0019 |
-| int4, groups of 32 | 4.5 | 547 | 89.1% | 0.9400 | 0.153 |
-| int4, groups of 128 | 4.1 | 502 | 88.5% | 0.8914 | 0.211 |
+| Llama 3.2 1B | int8, per channel | 974 | 98.4% | 0.9988 | 0.0019 |
+| Llama 3.2 1B | int4, groups of 32 | 547 | 89.1% | 0.9400 | 0.153 |
+| Granite 4.2 3B | int8, per channel | 3,148 | 97.9% | 0.9981 | 0.0083 |
+| Granite 4.2 3B | int4, groups of 32 | 1,769 | 79.2% | 0.9384 | 0.429 |
 
-The same measurement for Granite 4.2 3B:
+## Speculative decoding
 
-| weights | bits/weight | MB uploaded per pass | top-1 agreement | logit cosine | KL |
-|---|---|---|---|---|---|
-| int8, per channel | 8.0 | 3,148 | 97.9% | 0.9981 | 0.0083 |
-| int4, groups of 32 | 4.5 | 1,769 | 79.2% | 0.9384 | 0.429 |
+A streamed pass costs the same for 1 token or 8, because the weight upload dominates.
+`stickllm/speculate.py` fills the other 7 slots with guesses, and one pass checks them
+all:
 
-int4 costs Granite more than it costs Llama: its top token changes at one position in
-five. int8 keeps it close to the original at almost twice the upload.
+- **Prompt lookup** finds the last few tokens earlier in the conversation and guesses
+  what followed them. It costs nothing and does well when replies quote the prompt.
+- **A draft model** runs a small sibling with the same vocabulary on the host CPU (for
+  example SmolLM2 135M for SmolLM2 1.7B, or Gemma 3 270M for Gemma 3 1B and 4B).
 
-Checked so far without the stick (it hung, see Troubleshooting):
-
-- The layer graph compiles for the Myriad X in both formats, at 1 and 8 tokens per block.
-  `patches/0002-myriad-compile-only.patch` adds `MYRIAD_COMPILE_ONLY=1`, which compiles
-  and exports a blob without opening a device.
-- The same engine code on OpenVINO 2026.5's CPU plugin matches the float32 reference with
-  the same dequantized weights at cosine 0.99999 per position, with the same top token
-  every time, in both formats (`tests/test_stream.py`).
-- Driven through the chat loop there, int4 Llama 3.2 1B and int4 Granite 4.2 3B both
-  answer "What is the capital of France?" with "The capital of France is Paris."
-- The numpy reference for Granite (its embedding, attention, residual and logit
-  multipliers folded into the weights) matches Hugging Face transformers on a 30-token
-  chat: largest logit difference 2.1e-4, same top token at every position.
-
-Not measured yet: speed on the stick. Each token moves 547 MB (Llama, int4) or 1,769 MB
-(Granite, int4) over USB, so USB throughput will set the pace; `scripts/probe_device.py` measures it, along with the
-cost of unpacking on the SHAVE cores and how much resident memory is free.
+Guesses are accepted by speculative sampling, so a reply has exactly the distribution
+plain decoding would give it; at temperature 0 it is the same reply. On the stick, a
+Llama 3.2 1B reply took 10 passes and 98 s instead of 17 passes and 138 s, word for
+word the same. In the demo, Qwen3 0.6B averaged 2.5 tokens per pass on a reply that
+repeated a list.
 
 ## The pop-up demo
 
@@ -159,34 +203,30 @@ cost of unpacking on the SHAVE cores and how much resident memory is free.
 .venv/bin/stickllm-demo
 ```
 
-![Granite 4.2 3B in the demo, running the stick's streamed graph on the OpenVINO CPU plugin](docs/demo-granite-cpu-plugin.png)
-
-*Granite 4.2 3B answering through the stick's int4 layer graph. The stick was hung when
-this was taken, so the graph ran on OpenVINO 2026.5's CPU plugin; the speeds are the
-Mac's, not the stick's.*
-
-Pick a model and where to run it, then chat:
-
-- **Models**: SmolLM2 135M (resident FP16), Llama 3.2 1B and Granite 4.2 3B (streamed,
-  int4 or int8), with their LMArena ratings.
-- **Devices**: the stick, the OpenVINO CPU plugin if the installed OpenVINO has one (it
-  runs the stick's exact graph, as a check), or the float32 numpy reference. Rescan
-  finds a stick plugged in after the window opened.
-- **Speed**: decode and prompt tokens per second, and a latency chart per token.
-- **Hardware**: VPU die temperature from the stick's sensor, the share of each pass the
-  device spends executing (from OpenVINO's per-stage counters, with the device-side USB
-  receive time broken out), the payload rate, host CPU and memory, and context fill.
-- **Where each pass goes**: device time per stage type, plus the time spent outside the
-  device's stages (host work and the USB link).
-- **Layer pipeline**: for streamed models, a cell per layer that lights up as each layer
-  finishes, shaded by how long it took.
+- **Models**: all 23, grouped by family, with size, LMArena rating and whether the
+  weights are on disk. The selected model lists what makes its architecture different.
+- **Settings**: the stick, OpenVINO's CPU plugin if installed, or the float32 reference
+  on the Mac; int4 or int8; context length; tokens per pass; and guessing (off, from the
+  chat, or a draft model).
+- **Chat**: confirmed guesses are highlighted in the reply as they arrive. Loading
+  progress and errors appear as quiet lines in the conversation.
+- **Readouts**: decode speed, seconds per pass, tokens per pass, and the die temperature
+  from the stick's own sensor.
+- **Passes**: one stacked bar per pass, newest on the right, split into device stages
+  and USB plus host time; hover for the numbers.
+- **Last pass**: the device stages grouped by hardware: matmuls on the SHAVE cores or the
+  compute engine, unpacking quantized weights, elementwise work, softmax and norms.
+- **Layers**: for streamed models, one bar per layer that lights as the layer runs,
+  sized by its time. For the resident model, which compute unit runs each matmul.
+- **Speculative decoding**: the last pass's guesses, kept or missed, and the acceptance
+  rate.
 
 The window is a Chrome app window if Chrome is installed, else a browser tab. The server
 listens on 127.0.0.1 only. It opens the window on a one-time link that sets an HttpOnly,
 SameSite=Strict session cookie; every other request needs that cookie and a 127.0.0.1
 `Host`, and POSTs need a same-origin `Origin`, so other web pages can't drive the stick.
-Quitting (the button or Ctrl-C) waits for the pass in flight, because killing a process
-mid-inference can hang the stick.
+Quitting waits for the pass in flight, because killing a process mid-inference can hang
+the stick.
 
 ## Quick start
 
@@ -196,20 +236,21 @@ You need an NCS2, Homebrew, and [uv](https://docs.astral.sh/uv/).
 brew install cmake ninja pkg-config libusb
 git clone https://github.com/stephenoffer/llm-on-a-stick && cd llm-on-a-stick
 scripts/setup.sh            # venv + deps, then builds OpenVINO 2022.3.2 (about 5 min on an M3 Pro)
-.venv/bin/stickllm          # chat
+.venv/bin/stickllm          # chat with SmolLM2 135M
 ```
 
-The first run calibrates (about 10 s on the CPU) and compiles the graph for the stick
-(about 10 s). The compiled blob is cached under `blobs/`, so later starts take a few
-seconds, most of them spent loading 270 MB of weights over USB.
+A model's first run downloads it, calibrates on the CPU and quantizes; the results are
+cached under `blobs/`, keyed by the source code, so later starts take seconds. After
+updating the code, old entries in `blobs/` are never read again and can be deleted.
 
 ```
+stickllm --list                                      # the models, sizes and LMArena ratings
+stickllm --model qwen3-0.6b                          # any model from the list, streamed in int4
+stickllm --model llama3.2-1b --weights int8          # twice the USB traffic, closer to the original
+stickllm --model gemma3-1b --draft lookup            # guess tokens from the conversation
+stickllm --model smollm2-1.7b --draft model          # ... or with SmolLM2 135M on the host CPU
 stickllm --prompt "Write a haiku about USB sticks"   # one answer, then exit
-stickllm --cpu                                       # same chat on the float32 numpy reference
-stickllm --save-svg docs/demo.svg                    # record the session as an SVG
-stickllm --model llama3.2-1b                         # Llama 3.2 1B, int4 weights streamed per layer
-stickllm --model llama3.2-1b --weights int8          # twice the USB traffic, near-lossless
-stickllm --model granite4.2-3b                       # Granite 4.2 3B: 1.8 GB per pass in int4
+stickllm --cpu                                       # the float32 numpy reference instead of the stick
 stickllm-demo                                        # the pop-up window
 ```
 
@@ -217,18 +258,21 @@ stickllm-demo                                        # the pop-up window
 
 | path | what it does |
 |---|---|
-| `stickllm/weights.py` | safetensors reader with bf16 → fp32 by hand (no torch), config, weight folding, RoPE (incl. Llama 3 scaling) |
-| `stickllm/cpu.py` | float32 numpy decode step on the folded weights: the reference, and `--cpu` |
-| `stickllm/graph.py` | the FP16 static decode graph for the Myriad X |
-| `stickllm/quant.py` | int8/int4 quantization with a clipping search, exact int4 packing |
+| `stickllm/weights.py` | safetensors reader (bf16 → fp32 by hand, no torch), `ModelConfig` for every family, weight folding, RoPE scaling |
+| `stickllm/cpu.py` | float32 numpy decode step: the reference, and `--cpu` |
+| `stickllm/graph.py` | the transformer layer in FP16 for the Myriad X, the resident decode graph, device profiling |
+| `stickllm/quant.py` | int8/int4 quantization, the Q4_0 grid, the gain split, exact int4 packing |
 | `stickllm/stream.py` | the streamed engine: one layer graph, weights as inputs, blocks of tokens |
-| `stickllm/calibrate.py` | the plugin's weight-shift formula and the overflow check |
-| `stickllm/stick.py` | compiles or loads the blob, owns the KV cache, runs a step |
-| `stickllm/chat.py` | chat templates (ChatML, Llama 3, Granite 4), sampling, multi-turn cache reuse |
-| `stickllm/models.py` | the model list (with LMArena ratings) and `load_engine` |
-| `stickllm/__main__.py` | the terminal demo |
+| `stickllm/stick.py` | the resident engine: compiles or loads the blob, owns the KV cache |
+| `stickllm/calibrate.py` | output ranges, the plugin's weight-shift formula, output shifts, the residual scale |
+| `stickllm/chat.py` | each model's own chat template, sampling, multi-turn cache reuse |
+| `stickllm/speculate.py` | prompt lookup and draft-model guessing |
+| `stickllm/models.py` | the model list (with LMArena ratings and draft pairs) and `load_engine` |
+| `stickllm/__main__.py` | the terminal chat |
 | `stickllm/demo.py`, `demo.html` | the pop-up demo: local server and page |
 | `scripts/build_openvino.sh` | clone, patch and build OpenVINO 2022.3.2 with MYRIAD |
+| `scripts/check_hf.py` | a real checkpoint's reference against transformers |
+| `scripts/check_stick.py` | a real model on the stick against the same weights and the float32 model |
 | `scripts/quant_quality.py` | what each weight format costs a model, on the CPU |
 | `scripts/probe_device.py` | USB bandwidth, SHAVE unpack cost and free memory on the stick |
 | `scripts/bench.py` | decode and prompt speed, resident or streamed |
@@ -240,35 +284,50 @@ stickllm-demo                                        # the pop-up window
 .venv/bin/python -m pytest
 ```
 
-- `test_cpu_reference.py`: the numpy reference matches Hugging Face transformers on
-  every logit (atol 2e-3).
-- `test_calibrate.py`: the shift formula matches `weights_analysis.cpp`.
-- `test_chat.py`: cache reuse between turns, dropping old turns when the context fills,
-  and feeding prompts to block engines in chunks.
-- `test_templates.py`: each chat template renders exactly like the model's own Jinja one.
-- `test_quant.py`: int4 packing round-trips through the device's FP16 arithmetic.
-- `test_stream.py`: the streamed engine tracks the reference on any OpenVINO device
-  present (the stick, or a recent OpenVINO's CPU plugin).
-- `test_stick.py`: the resident engine's logits track the reference at every position,
-  on the stick or a recent OpenVINO's CPU plugin.
+- `test_families.py`: the reference against transformers on a tiny checkpoint of each
+  family, and the residual scale changes nothing.
+- `test_family_engines.py`: both engines against the reference on those checkpoints, on
+  any OpenVINO device present.
+- `test_cpu_reference.py`: SmolLM2's reference against transformers.
+- `test_templates.py`: 14 models' chat templates against `apply_chat_template`.
+- `test_models.py`: every registered config parses, fits the context, and shares a
+  vocabulary with its draft model.
+- `test_speculate.py`: guessing never changes a greedy reply, and speculative sampling
+  keeps the model's distribution.
+- `test_quant.py`: int4 packing round-trips through the device's FP16 arithmetic, the
+  Q4_0 grid is exact for weights on it, and the gain split picks the smaller error.
+- `test_calibrate.py`: the shift formula matches the plugin's, and the residual scale
+  keeps the stream inside FP16.
+- `test_stream.py`, `test_stick.py`: SmolLM2 on each engine tracks the reference, and a
+  pass reports per-stage device time even when its graph came from the cache.
+- `test_chat.py`: cache reuse between turns, dropping old turns when the context fills.
 - `test_demo.py`: the demo server refuses requests without the session cookie, from
-  another `Host` or another `Origin`, and rejects bad input; a chat turn streams through
-  it on the numpy reference.
+  another `Host` or `Origin`, and rejects bad input; a chat turn streams through it.
+
+Tests that need a device run on the stick if one is plugged in, and on OpenVINO's CPU
+plugin if the installed OpenVINO has one.
 
 ## Troubleshooting
 
 - **The stick stops responding after a crash.** Don't kill a process while the stick is
-  mid-inference: the firmware can hang so hard that neither XLink nor a USB reset
-  reaches it (I tried both). Unplug the stick and plug it back in.
-- **Only one process can use the stick at a time.**
+  mid-inference: the firmware can hang so hard that neither XLink nor a USB reset reaches
+  it. Unplug the stick and plug it back in. It also reboots itself after some hangs and
+  works again on the next open.
+- **Only one process can use the stick at a time.** Quit the demo before running the
+  terminal chat or the tests.
 - **Linux or a Raspberry Pi** should work with the same build script plus Intel's udev
   rules, since 2022.3 supports MYRIAD there. I've only tested macOS 14 on an M3 Pro.
 
 ## Limitations
 
-- The context is fixed when the graph compiles (`--context`, default 256 tokens). The
-  whole KV cache crosses USB on every step, so a longer context costs latency on every
-  token, not just memory. When a chat outgrows it, the oldest turns are dropped.
-- On the resident engine the prompt runs one token per step. A second graph that batches the prompt would need
-  its own copy of the weights, and two copies don't fit in the stick's 512 MB.
-- SmolLM2-135M is small. It is fluent and often wrong.
+- Streamed models are slow: every pass uploads all the weights, so a 1B model in int4
+  makes about one pass every 4 to 6 seconds. Speculative decoding helps most when the
+  reply repeats text.
+- The context is fixed when the graph compiles (`--context`, 128 to 1024 tokens). The
+  KV cache crosses USB with every pass. Gemma 3 270M and 1B are limited to their
+  512-token attention window, and Phi-3.5 and Phi-4 mini to LongRoPE's original length.
+- int4 costs small models real accuracy: in the tables above, the float32 model's top
+  token survives at 71% to 89% of positions. int8 is close to lossless but doubles the
+  upload, and int8 Llama 3.2 1B doesn't compile for the stick.
+- The resident engine runs prompts one token per step: a second graph that batched the
+  prompt would need its own copy of the weights, and two copies don't fit in 512 MB.

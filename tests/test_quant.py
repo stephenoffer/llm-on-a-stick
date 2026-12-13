@@ -40,3 +40,41 @@ def test_int8_per_channel_is_nearly_lossless():
 def test_rejects_groups_that_do_not_divide_the_input():
     with pytest.raises(ValueError):
         quantize(np.zeros((4, 100)), 4, 32)
+
+
+def test_q4_0_grid_is_exact_for_its_extreme_and_on_grid_weights():
+    rng = np.random.default_rng(0)
+    d = rng.uniform(0.01, 1.0, (4, 2, 1)) * rng.choice([-1.0, 1.0], (4, 2, 1))
+    codes = rng.integers(-8, 8, (4, 2, 32)).astype(np.float32)
+    codes[..., 0] = -8  # the extreme: llama.cpp's Q4_0 maps it to -8
+    weight = (codes * d).reshape(4, 64)
+    q, scale = quantize(weight, 4, 32, grid="q4_0")
+    np.testing.assert_allclose(dequantize(q, scale), weight, rtol=1e-6, atol=1e-7)
+    assert (q.reshape(4, 2, 32)[..., 0] == -8).all()
+
+
+@pytest.mark.parametrize("spiky", [True, False])
+def test_split_gain_keeps_the_raw_weights_under_a_spiky_gain(spiky):
+    """One loud channel per group: folding it would coarsen the rest of the group."""
+    from stickllm.quant import split_gain
+
+    rng = np.random.default_rng(1)
+    raw = rng.standard_normal((64, 128)).astype(np.float32)
+    gain = np.ones(128, np.float32)
+    if spiky:
+        gain[::32] = 60.0
+    else:  # the weights' loud channels are the ones a small gain tames: folding helps
+        raw[:, ::32] *= 60.0
+        gain[::32] = 1 / 60.0
+    energy = np.ones(128, np.float32)
+    weight, scale = split_gain(raw, gain, energy, 4, 32)
+    np.testing.assert_allclose(weight * scale, raw * gain, rtol=1e-5)  # the split is exact before quantization
+    folded = np.allclose(scale, 1.0)
+    assert folded is not spiky
+    errors = {}
+    for a in (0.0, 1.0):
+        w = raw * gain ** a
+        s = gain / gain ** a
+        errors[a] = np.square(dequantize(*quantize(w, 4, 32)) * s - raw * gain).sum()
+    chosen = np.square(dequantize(*quantize(weight, 4, 32)) * scale - raw * gain).sum()
+    assert chosen <= min(errors.values()) + 1e-6

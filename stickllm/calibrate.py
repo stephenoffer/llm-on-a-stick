@@ -21,8 +21,9 @@ only the overflow rule), for 140 ms per token instead of 101.
 
 import numpy as np
 
-from .chat import encode, template_for
+from .chat import encode
 from .cpu import CpuLlama
+from .weights import fold_residual_scale
 
 FP16_MAX = 65504.0
 HEADROOM = 4.0  # outputs the calibration chats did not reach may still come
@@ -46,14 +47,14 @@ def plugin_weight_shift(weight):
     return max(min(-mean, shift, 9), 0)  # 9 is correctShift's cap for FullyConnected
 
 
-def output_ranges(config, weights, tokenizer, max_len, linears=None):
-    """Largest |output| of every named matmul over the calibration chats.
-    `linears` are float32 linear_weights to reuse instead of folding them again."""
+def output_ranges(config, weights, tokenizer, template, max_len, linears=None):
+    """Largest |output| of every named matmul and of the residual stream over the
+    calibration chats, plus the input energies CpuLlama.step records (l{i}_qkv_in,
+    l{i}_gate_up_in). `linears` are float32 linear_weights to reuse."""
     stats = {}
-    template = template_for(tokenizer)
     for prompt in PROMPTS:
         cpu = CpuLlama(config, weights, max_len, linears)
-        ids = encode(tokenizer, template.format([("user", prompt)]))
+        ids = encode(tokenizer, template.format([("user", prompt)]))[:max_len]
         for position, token in enumerate(ids):
             logits = cpu.step(token, position, stats)
         for position in range(len(ids), min(len(ids) + NEW_TOKENS, max_len)):
@@ -66,6 +67,25 @@ def output_shift(output_range, limit=14):
     still fits in FP16 (0 if even k = 0 leaves no headroom)."""
     k = int(np.floor(np.log2(FP16_MAX / (HEADROOM * max(output_range, 1e-30)))))
     return min(max(k, 0), limit)
+
+
+def residual_scale(config, ranges):
+    """The power of two to divide the residual stream by so that it stays inside
+    FP16 with headroom (1 if it already does); `ranges` from output_ranges."""
+    peak = max(ranges[f"l{i}_residual"] for i in range(config.layers)) * HEADROOM
+    return float(2 ** max(0, int(np.ceil(np.log2(peak / FP16_MAX))))) if peak > FP16_MAX else 1.0
+
+
+def apply_residual_scale(config, ranges, linears):
+    """Pick residual_scale(config, ranges), fold it into `linears` (in place) and
+    `ranges`; return the new config."""
+    scale = residual_scale(config, ranges)
+    if scale == 1.0:
+        return config
+    for name in list(ranges):
+        if name.endswith("_residual") or (not config.post_norms and name.endswith(("_o", "_down"))):
+            ranges[name] /= scale
+    return fold_residual_scale(config, scale, linears)
 
 
 def hw_blacklist(linears, ranges):

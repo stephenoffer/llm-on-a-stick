@@ -30,13 +30,24 @@ def parse_format(name):
     return bits, int(match[2]) if match[2] else (32 if bits == 4 else None)
 
 
-def quantize(weight, bits, group):
-    """Return (q int8 [out, in], scale float32 [out, in // group])."""
+def quantize(weight, bits, group, grid="search"):
+    """Return (q int8 [out, in], scale float32 [out, in // group]).
+
+    grid "search" tries clipping levels at 4 bits and refits each scale; "q4_0" is
+    llama.cpp's Q4_0, the grid quantization-aware trained checkpoints are trained
+    for: scale = the group's largest-magnitude weight / -8, so that weight is exact."""
     out, inp = weight.shape
     if inp % group:
         raise ValueError(f"{inp} input channels do not split into groups of {group}")
     w = weight.reshape(out, inp // group, group).astype(np.float32)
     lo, hi = -(2 ** (bits - 1)), 2 ** (bits - 1) - 1
+    if grid == "q4_0":
+        if bits != 4:
+            raise ValueError("the q4_0 grid is 4-bit")
+        extreme = np.take_along_axis(w, np.abs(w).argmax(-1)[..., None], -1)
+        scale = np.where(extreme == 0, 1.0, extreme / -8.0)
+        q = np.clip(np.rint(w / scale), lo, hi)
+        return q.astype(np.int8).reshape(out, inp), scale[..., 0].astype(np.float32)
     absmax = np.abs(w).max(-1, keepdims=True)
     absmax[absmax == 0] = 1.0
     best_err = best_scale = None
@@ -76,3 +87,27 @@ def unpack_int4(packed):
     high = np.floor(v / np.float16(16) - np.float16(8))
     low = v - np.float16(136) - np.float16(16) * high
     return np.concatenate([low, high], axis=0).T.astype(np.int8)
+
+
+GAIN_SPLITS = (0.0, 0.5, 1.0)  # exponents a tried by split_gain
+
+
+def split_gain(raw, gain, energy, bits, group, grid="search", splits=GAIN_SPLITS):
+    """How to quantize x @ (raw * gain)^T, where `gain` scales the input channels:
+    quantize raw * |gain|**a and multiply the input by gain / |gain|**a at run time.
+
+    a = 1 folds the whole gain into the weights, a = 0 keeps the raw weights. Folding
+    a spiky gain lets one loud channel set the step for its whole group (Gemma's gains
+    reach 50). Picks the a in `splits` with the least output error, estimated as the
+    weight error per input channel times `energy`, that channel's mean square input.
+    Returns (weight to quantize [out, in] float32, input scale [in] float32)."""
+    want = raw * gain
+    best = None
+    for a in splits:
+        magnitude = np.abs(gain) ** a if a else np.ones_like(gain)  # a dead channel (gain 0) stays dead
+        scale = np.divide(gain, magnitude, out=np.zeros_like(gain), where=magnitude != 0)
+        weight = raw * magnitude
+        error = (np.square(dequantize(*quantize(weight, bits, group, grid)) * scale - want).sum(0) * energy).sum()
+        if best is None or error < best[0]:
+            best = (error, weight, scale)
+    return best[1], best[2].astype(np.float32)

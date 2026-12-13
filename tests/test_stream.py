@@ -4,14 +4,12 @@ stick (MYRIAD, OpenVINO 2022.3) or the CPU plugin of a recent OpenVINO."""
 
 import numpy as np
 import pytest
-from tokenizers import Tokenizer
-
-from stickllm.chat import encode, template_for
+from stickllm.chat import encode, load_chat
 from stickllm.cpu import CpuLlama
 from stickllm.graph import MASK_VALUE, ov
 from stickllm.quant import parse_format
-from stickllm.stream import MATMULS, StreamedLlama, block_inputs, unpack_matmul
-from stickllm.weights import load_model
+from stickllm.stream import StreamedLlama, block_mask, block_rope, unpack_matmul
+from stickllm.weights import ModelConfig, load_model, rope_cos_sin, rope_tables
 
 DEVICES = [d for d in ("MYRIAD", "CPU") if d in ov.Core().available_devices]
 CONTEXT, BLOCK, NEW_TOKENS = 64, 4, 8
@@ -20,28 +18,36 @@ COSINE_FLOOR = 0.999  # same weights on both sides: only FP16 arithmetic differs
 
 def dequantized(engine):
     """The float32 matrices the engine's packed weights stand for."""
-    bits, _ = parse_format(engine.weight_format)
-    linears = {"lm_head": engine.lm_head}
-    for i, layer in enumerate(engine.layers):
-        for name in MATMULS:
-            linears[f"l{i}_{name}"] = unpack_matmul(
-                layer[f"{name}_codes"], layer[f"{name}_scales"], layer[f"{name}_unscale"], bits)
-    return linears
+    return engine.effective_linears()
 
 
-def test_block_inputs_mask_is_causal_over_past_and_block():
-    from stickllm.weights import LlamaConfig
-
-    config = LlamaConfig(hidden=8, layers=1, heads=2, kv_heads=1, head_dim=4, ffn=8, vocab=4,
-                         eps=1e-5, rope_theta=1e4, tie_embeddings=True)
-    cos, sin, mask = block_inputs(config, np.ones(2), start=3, block=2, max_len=6)
+def test_block_mask_is_causal_over_past_and_block():
+    config = ModelConfig(hidden=8, layers=1, heads=2, kv_heads=1, head_dim=4, ffn=8, vocab=4, eps=1e-5, rope_theta=1e4)
+    mask = block_mask(config, start=3, block=2, max_len=6)
     visible = mask[0] == 0
-    assert mask.shape == (1, 4, 8) and cos.shape == sin.shape == (2, 4, 4)
+    assert mask.shape == (1, 4, 8)
     for row, token in enumerate([0, 0, 1, 1]):  # two query heads share each KV head
         assert visible[row, :3].all() and not visible[row, 3:6].any()  # past slots 0-2 only
         assert list(visible[row, 6:]) == [True, token == 1]  # the block, causally
-    assert (cos[:, 3] == 1).all() and (sin[:, 3] == 0).all()  # the V row is not rotated
     assert mask.min() == np.float16(MASK_VALUE)
+
+
+def test_folded_query_key_gains_equal_a_gain_after_the_norm():
+    """block_rope's cos/sin with the gains folded in must equal rope(gain * x)."""
+    from stickllm.cpu import rotate_half
+
+    config = ModelConfig(hidden=8, layers=1, heads=1, kv_heads=1, head_dim=8, ffn=8, vocab=4, eps=1e-5,
+                         rope_theta=1e4, qk_norm=True, rotary_dim=6)
+    rng = np.random.default_rng(0)
+    vectors = {"l0_q_gain": rng.standard_normal(8).astype(np.float32),
+               "l0_k_gain": rng.standard_normal(8).astype(np.float32)}
+    cos, sin = block_rope(config, rope_tables(config), vectors, start=5, block=1)
+    x = rng.standard_normal((2, 8)).astype(np.float32)  # a query row and a key row
+    plain_cos, plain_sin = rope_cos_sin(5, rope_tables(config)[0], 8)
+    gained = x * np.stack([vectors["l0_q_gain"], vectors["l0_k_gain"]])
+    want = gained * plain_cos + rotate_half(gained, 6) * plain_sin
+    got = x * cos[0, 0].astype(np.float32) + rotate_half(x, 6) * sin[0, 0].astype(np.float32)
+    np.testing.assert_allclose(got, want, rtol=2e-3, atol=2e-3)
 
 
 @pytest.mark.parametrize("device", DEVICES or [pytest.param("none", marks=pytest.mark.skip("no OpenVINO device"))])
@@ -49,10 +55,10 @@ def test_block_inputs_mask_is_causal_over_past_and_block():
 def test_matches_cpu_reference(model_dir, device, weight_format):
     engine = StreamedLlama(model_dir, max_len=CONTEXT, weight_format=weight_format, block=BLOCK,
                            device=device, log=lambda _: None)
-    config, weights = load_model(model_dir)
-    reference = CpuLlama(config, weights, CONTEXT, dequantized(engine))
-    tokenizer = Tokenizer.from_file(f"{model_dir}/tokenizer.json")
-    tokens = encode(tokenizer, template_for(tokenizer).format([("user", "What is the capital of France?")]))
+    _, weights = load_model(model_dir)
+    reference = CpuLlama(engine.config, weights, CONTEXT, dequantized(engine))  # with its residual scale
+    tokenizer, template = load_chat(model_dir)
+    tokens = encode(tokenizer, template.format([("user", "What is the capital of France?")]))
 
     cosines, agree = [], []
 
@@ -78,15 +84,18 @@ def test_matches_cpu_reference(model_dir, device, weight_format):
 
 @pytest.mark.parametrize("device", DEVICES or [pytest.param("none", marks=pytest.mark.skip("no OpenVINO device"))])
 def test_last_pass_reports_timings(model_dir, device):
-    engine = StreamedLlama(model_dir, max_len=CONTEXT, weight_format="int4", block=BLOCK, device=device,
-                           log=lambda _: None, profile=True)
-    finished = []
-    engine.on_layer = lambda index, seconds: finished.append(index)
-    engine.run([1, 2, 3], 0)
-    last = engine.last_pass
-    assert finished == list(range(engine.config.layers)) and len(last["layer_seconds"]) == engine.config.layers
-    assert last["tokens"] == 3 and last["usb_bytes"] == engine.usb_bytes_per_step
-    assert 0 < last["device_seconds"] <= last["seconds"] and last["stages"]
+    for load in ("first", "cached"):  # a graph imported from the cache would report one "UNKNOWN" stage
+        engine = StreamedLlama(model_dir, max_len=CONTEXT, weight_format="int4", block=BLOCK, device=device,
+                               log=lambda _: None, profile=True)
+        finished = []
+        engine.on_layer = lambda index, seconds: finished.append(index)
+        engine.run([1, 2, 3], 0)
+        last = engine.last_pass
+        assert finished == list(range(engine.config.layers)) and len(last["layer_seconds"]) == engine.config.layers
+        assert last["tokens"] == 3 and last["usb_bytes"] == engine.usb_bytes_per_step
+        assert 0 < last["device_seconds"] <= last["seconds"] and last["stages"], load
+        assert not any(stage.startswith("UNKNOWN") for stage in last["stages"]), (load, last["stages"])
+        del engine
 
 
 @pytest.mark.parametrize("weight_format", ["int8", "int4", "int4g64"])
