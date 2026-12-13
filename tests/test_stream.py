@@ -88,7 +88,7 @@ def test_last_pass_reports_timings(model_dir, device):
         engine = StreamedLlama(model_dir, max_len=CONTEXT, weight_format="int4", block=BLOCK, device=device,
                                log=lambda _: None, profile=True)
         finished = []
-        engine.on_layer = lambda index, seconds: finished.append(index)
+        engine.on_layer = lambda index, seconds, finished=finished: finished.append(index)
         engine.run([1, 2, 3], 0)
         last = engine.last_pass
         assert finished == list(range(engine.config.layers)) and len(last["layer_seconds"]) == engine.config.layers

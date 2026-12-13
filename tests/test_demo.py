@@ -154,6 +154,15 @@ def test_chat_turn_on_the_reference(server, cookie):
         if "Paris" in "".join(pieces) or len(pieces) == 12:
             break
     assert "Paris" in "".join(pieces)
+    while events.until("state")["busy"] != "idle":
+        pass
+    events.conn.close()
+
+    # a page opened now (or reloaded) gets the conversation so far
+    events = Events(port, cookie)
+    transcript = events.until("state")["transcript"]
+    assert [turn["role"] for turn in transcript] == ["user", "assistant"]
+    assert transcript[0]["text"] == ask["text"] and "Paris" in transcript[1]["text"]
     events.conn.close()
 
 

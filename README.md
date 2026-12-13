@@ -203,23 +203,30 @@ repeated a list.
 .venv/bin/stickllm-demo
 ```
 
-- **Models**: all 23, grouped by family, with size, LMArena rating and whether the
-  weights are on disk. The selected model lists what makes its architecture different.
-- **Settings**: the stick, OpenVINO's CPU plugin if installed, or the float32 reference
-  on the Mac; int4 or int8; context length; tokens per pass; and guessing (off, from the
-  chat, or a draft model).
-- **Chat**: confirmed guesses are highlighted in the reply as they arrive. Loading
-  progress and errors appear as quiet lines in the conversation.
-- **Readouts**: decode speed, seconds per pass, tokens per pass, and the die temperature
-  from the stick's own sensor.
-- **Passes**: one stacked bar per pass, newest on the right, split into device stages
-  and USB plus host time; hover for the numbers.
-- **Last pass**: the device stages grouped by hardware: matmuls on the SHAVE cores or the
-  compute engine, unpacking quantized weights, elementwise work, softmax and norms.
-- **Layers**: for streamed models, one bar per layer that lights as the layer runs,
-  sized by its time. For the resident model, which compute unit runs each matmul.
-- **Speculative decoding**: the last pass's guesses, kept or missed, and the acceptance
-  rate.
+It looks like a chat app: the conversation in the middle, the model picker behind the
+model name at the top, and a performance panel on the right that you can hide.
+
+- **Model picker**: all 23 models, grouped by family, with size, LMArena rating and
+  whether the weights are on disk. Selecting one shows what makes its architecture
+  different and how to run it: the stick, OpenVINO's CPU plugin if installed, or the
+  float32 reference on the Mac; int4 or int8; context length; tokens per pass; and
+  guessing (off, from the chat, or a draft model).
+- **Chat**: replies stream in as Markdown (paragraphs, lists, headings, code, bold and
+  italic), and words the model confirmed from guesses are highlighted as they arrive.
+  Each reply ends with its token count, time, decode speed and tokens per pass. A new
+  model starts a new conversation; reloading the page brings back the turns the model
+  still has in context. The bar under the message box shows how full the context is.
+- **Performance panel**: decode speed, seconds per pass, tokens per pass and the die
+  temperature from the stick's own sensor. Below them:
+  - **Passes**: one stacked bar per pass, newest on the right, split into device stages
+    and USB plus host time. Hover a bar for its numbers.
+  - **Last pass**: the device stages grouped by hardware: matmuls on the SHAVE cores or
+    the compute engine, unpacking quantized weights, elementwise work, softmax and norms.
+  - **Layers**: for streamed models, one bar per layer that lights as the layer runs,
+    sized by its time. For the resident model, which compute unit runs each matmul.
+  - **Speculative decoding**: the last pass's guesses, kept or missed, and the
+    acceptance rate.
+  - Sampling (temperature and maximum new tokens), and the bytes each pass moves over USB.
 
 The window is a Chrome app window if Chrome is installed, else a browser tab. The server
 listens on 127.0.0.1 only. It opens the window on a one-time link that sets an HttpOnly,

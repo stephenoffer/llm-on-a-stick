@@ -204,7 +204,10 @@ class Worker(threading.Thread):
         self.publish_state()
 
     def publish_state(self):
-        self.hub.publish("state", models=self.cards, loaded=self.loaded, busy=self.busy,
+        # the turns the model still has in context, so a reloaded page can show them
+        transcript = [{"role": role, "text": text} for role, text in self.conversation.turns] if self.conversation else []
+        self.hub.publish("state", models=self.cards, loaded=self.loaded, busy=self.busy, transcript=transcript,
+                         context_used=len(self.conversation.cached) if self.conversation else 0,
                          devices=[{"id": d, "label": DEVICE_LABELS[d]} for d in self.devices],
                          arena_snapshot=ARENA_SNAPSHOT, contexts=CONTEXTS, blocks=BLOCKS, drafters=DRAFTERS)
 
