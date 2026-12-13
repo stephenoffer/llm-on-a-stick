@@ -1,0 +1,30 @@
+[project]
+name = "stickllm"
+version = "0.1.0"
+description = "SmolLM2-135M chatting live on an Intel Neural Compute Stick 2 (Myriad X), via a patched OpenVINO 2022.3 built for Apple Silicon"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.8,<3.11"  # the last OpenVINO with a MYRIAD plugin (2022.3) supports up to 3.10
+dependencies = [
+    "numpy>=1.16.6,<1.25",  # OpenVINO 2022.3's own pin
+    "tokenizers",
+    "huggingface_hub",
+    "rich",
+]
+
+[project.optional-dependencies]
+build = ["cython<3", "setuptools", "wheel"]
+dev = ["pytest", "torch", "transformers<5"]
+
+[project.scripts]
+stickllm = "stickllm.__main__:main"
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["stickllm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,21 @@
+diff --git a/src/plugins/intel_myriad/myriad_plugin/myriad_executable_network.cpp b/src/plugins/intel_myriad/myriad_plugin/myriad_executable_network.cpp
+index b33586e0..9c36c1ce 100644
+--- a/src/plugins/intel_myriad/myriad_plugin/myriad_executable_network.cpp
++++ b/src/plugins/intel_myriad/myriad_plugin/myriad_executable_network.cpp
+@@ -16,6 +16,7 @@
+ #include <legacy/net_pass.h>
+ #include <vpu/compile_env.hpp>
+ #include <vpu/configuration/options/log_level.hpp>
++#include <vpu/configuration/options/enable_force_reset.hpp>
+ #include <vpu/configuration/options/throughput_streams.hpp>
+ #include <vpu/configuration/options/exclusive_async_requests.hpp>
+ #include <vpu/configuration/options/performance_hint.hpp>
+@@ -49,7 +50,7 @@ ExecutableNetwork::ExecutableNetwork(
+         logLevel,
+         consoleOutput());
+ 
+-    _executor = std::make_shared<MyriadExecutor>(false, std::move(mvnc), logLevel, _log);
++    _executor = std::make_shared<MyriadExecutor>(_config.get<EnableForceResetOption>(), std::move(mvnc), logLevel, _log);
+ 
+     _supportedMetrics = {
+         METRIC_KEY(NETWORK_NAME),

@@ -1,0 +1,6 @@
+.venv/
+third_party/
+blobs/
+__pycache__/
+*.egg-info/
+.pytest_cache/

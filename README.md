@@ -1,0 +1,139 @@
+# LLM on a Stick
+
+A chatbot running on a 2018 **Intel Neural Compute Stick 2**: SmolLM2-135M-Instruct
+runs all 30 transformer layers and the vocabulary projection on the stick's Movidius
+Myriad X VPU, in FP16. The host is an Apple Silicon Mac, a platform Intel never shipped
+NCS2 support for.
+
+The chat streams tokens with a live telemetry strip: the VPU die temperature (read from
+the stick's own sensor), decode speed, per-token latency, context fill, and the bytes
+that cross USB on each step.
+
+## What it took
+
+Intel dropped the MYRIAD plugin after OpenVINO 2022.3 and never built it for macOS
+arm64. The stick also has no dynamic shapes and keeps no state between inferences, and
+it computes only in FP16. A straight port of the model runs, but every answer comes out
+as garbage. Five things had to change.
+
+1. **Build the runtime.** `scripts/build_openvino.sh` builds OpenVINO 2022.3.2 (the
+   last release with MYRIAD) natively for arm64 macOS. The plugin, the XLink USB stack
+   and the Python bindings all build with stock sources against Homebrew's libusb; the
+   only build fix is telling CMake 4 to accept the 2022-era submodules. The stick's
+   firmware still downloads from Intel's storage and matches the pinned SHA-256.
+
+2. **A static decode graph with the KV cache on the host.** `stickllm/graph.py` builds
+   one decode step directly with the OpenVINO opset API. The inputs are one token's
+   embedding, the RoPE rows, an attention mask and the whole KV cache (fixed at 256
+   slots). The outputs are the logits and that token's new K/V rows. The host keeps the
+   cache in FP16 numpy arrays that are bound to the infer request as shared memory, so
+   a step writes a few rows in place and calls `infer()`. RMSNorm gains and the
+   attention scale are folded into the weights, Q/K/V and gate/up are fused into single
+   matmuls, and RoPE's rotate-half is a constant 64x64 matmul. The stick runs MatMul,
+   MVN, Softmax, Sigmoid and reshapes, nothing else.
+
+3. **RMSNorm that survives the attention sink.** The first token of every chat
+   (`<|im_start|>`) is an attention sink: after layer 11 its residual stream reaches
+   about 26,000. Squaring that inside RMSNorm gives about 7e8, far past FP16's 65,504.
+   Dividing by `max|x|` first doesn't help either: the plugin rewrites `x / m` as
+   `x * (1/m)`, `1/26000` is an FP16 subnormal, and the VPU flushes subnormals to zero.
+   The fix is the Myriad's MVN kernel, which accumulates safely, applied to `[x, -x]`.
+   The mean of that is exactly zero, so MVN computes `x / sqrt(mean(x²) + eps)`, which
+   is RMSNorm.
+
+4. **Matmuls that saturate.** The plugin's `weights_analysis` pass scales every
+   hardware matmul's FP16 weights by `2^shift`, picked from the weights alone, and
+   divides the output back down afterwards. On the sink token, layer 11's
+   down-projection really outputs 25,936; scaled by 8 that saturates at 65,504 and
+   comes back as `65504 / 8 = 8188`. `stickllm/calibrate.py` reproduces the plugin's
+   shift formula, measures every matmul's output range with a float32 reference over a
+   few chats, and moves the layers that would overflow (3 of 121) to the SHAVE vector
+   cores through `MYRIAD_HW_BLACK_LIST`. The other 118 stay on the hardware engine.
+
+5. **A dead reset option.** If a process dies while holding the stick, the stick stays
+   booted and every later open fails. OpenVINO 2022.3 registers
+   `MYRIAD_ENABLE_FORCE_RESET` but never passes it on: the executor is always built
+   with `false`. `patches/0001-myriad-honor-force-reset.patch` wires it through, and the
+   engine always sets it.
+
+## Results
+
+Measured on an M3 Pro, with the stick on a USB 3 hub.
+
+- **Speed:** about 80 ms per token (12 tokens/s) with a 64-slot cache. Compiling the
+  graph for the stick took 9 s.
+- **Accuracy:** before the fixes, the stick's logits had a cosine similarity of 0.83
+  with the float32 reference on the very first token and were unrelated by the second
+  (cosine down to -0.68). With both fixes, the first token's logits match at
+  cosine 0.99997 and the new K/V rows at 0.9996.
+- **Temperature:** the VPU die ran at 28-32 °C.
+
+Still to measure: a whole conversation compared position by position
+(`tests/test_stick.py`), and speed at 128-512 slots (`scripts/bench.py`). The stick's
+firmware hung during development and needs a replug before those can run.
+
+## Quick start
+
+You need an NCS2, Homebrew, and [uv](https://docs.astral.sh/uv/).
+
+```bash
+brew install cmake ninja pkg-config libusb
+git clone https://github.com/stephenoffer/llm-on-a-stick && cd llm-on-a-stick
+scripts/setup.sh            # venv + deps, then builds OpenVINO 2022.3.2 (about 5 min on an M3 Pro)
+.venv/bin/stickllm          # chat
+```
+
+The first run calibrates (about 10 s on the CPU) and compiles the graph for the stick
+(about 10 s). The compiled blob is cached under `blobs/`, so later starts take a few
+seconds, most of them spent loading 270 MB of weights over USB.
+
+```
+stickllm --prompt "Write a haiku about USB sticks"   # one answer, then exit
+stickllm --cpu                                       # same chat on the float32 numpy reference
+stickllm --save-svg docs/demo.svg                    # record the session as an SVG
+```
+
+## Layout
+
+| path | what it does |
+|---|---|
+| `stickllm/weights.py` | safetensors reader with bf16 → fp32 by hand (no torch), config, RoPE tables |
+| `stickllm/cpu.py` | float32 numpy decode step: the reference, and `--cpu` |
+| `stickllm/graph.py` | the FP16 static decode graph for the Myriad X |
+| `stickllm/calibrate.py` | the plugin's weight-shift formula and the overflow check |
+| `stickllm/stick.py` | compiles or loads the blob, owns the KV cache, runs a step |
+| `stickllm/chat.py` | ChatML, sampling, multi-turn cache reuse |
+| `stickllm/__main__.py` | the terminal demo |
+| `scripts/build_openvino.sh` | clone, patch and build OpenVINO 2022.3.2 with MYRIAD |
+| `patches/` | the force-reset fix |
+
+## Tests
+
+```bash
+.venv/bin/python -m pytest
+```
+
+- `test_cpu_reference.py`: the numpy reference matches Hugging Face transformers on
+  every logit (atol 2e-3).
+- `test_calibrate.py`: the shift formula matches `weights_analysis.cpp`.
+- `test_chat.py`: cache reuse between turns and dropping old turns when the context fills.
+- `test_stick.py`: on the stick, logits track the reference at every position (skipped
+  without a stick).
+
+## Troubleshooting
+
+- **The stick stops responding after a crash.** Don't kill a process while the stick is
+  mid-inference: the firmware can hang so hard that neither XLink nor a USB reset
+  reaches it (I tried both). Unplug the stick and plug it back in.
+- **Only one process can use the stick at a time.**
+- **Linux or a Raspberry Pi** should work with the same build script plus Intel's udev
+  rules, since 2022.3 supports MYRIAD there. I've only tested macOS 14 on an M3 Pro.
+
+## Limitations
+
+- The context is fixed when the graph compiles (`--context`, default 256 tokens). The
+  whole KV cache crosses USB on every step, so a longer context costs latency on every
+  token, not just memory. When a chat outgrows it, the oldest turns are dropped.
+- The prompt runs one token per step. A second graph that batches the prompt would need
+  its own copy of the weights, and two copies don't fit in the stick's 512 MB.
+- SmolLM2-135M is small. It is fluent and often wrong.
