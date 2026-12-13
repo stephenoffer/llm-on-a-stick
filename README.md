@@ -125,6 +125,16 @@ teacher-forces the float32 model's own answers to 4 chats (192 scored positions)
 | int4, groups of 32 | 4.5 | 547 | 89.1% | 0.9400 | 0.153 |
 | int4, groups of 128 | 4.1 | 502 | 88.5% | 0.8914 | 0.211 |
 
+The same measurement for Granite 4.2 3B:
+
+| weights | bits/weight | MB uploaded per pass | top-1 agreement | logit cosine | KL |
+|---|---|---|---|---|---|
+| int8, per channel | 8.0 | 3,148 | 97.9% | 0.9981 | 0.0083 |
+| int4, groups of 32 | 4.5 | 1,769 | 79.2% | 0.9384 | 0.429 |
+
+int4 costs Granite more than it costs Llama: its top token changes at one position in
+five. int8 keeps it close to the original at almost twice the upload.
+
 Checked so far without the stick (it hung, see Troubleshooting):
 
 - The layer graph compiles for the Myriad X in both formats, at 1 and 8 tokens per block.
