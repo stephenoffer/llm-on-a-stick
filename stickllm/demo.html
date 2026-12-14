@@ -265,7 +265,7 @@ dialog::backdrop { background: rgba(3,8,15,.65); }
           <div class="readout"><b id="r-rate">–</b><span>tokens per second</span><small id="c-rate">decoding, this reply</small></div>
           <div class="readout"><b id="r-pass">–</b><span>seconds per pass</span><small id="c-pass">last pass</small></div>
           <div class="readout"><b id="r-tpp">–</b><span>tokens per pass</span><small id="c-tpp">more with guessing on</small></div>
-          <div class="readout"><b id="r-temp">–</b><span>die temperature</span><small id="c-temp">Myriad X, °C</small></div>
+          <div class="readout" id="temp-readout"><b id="r-temp">–</b><span>die temperature</span><small id="c-temp">Myriad X, °C</small></div>
         </div>
       </section>
       <section class="part live">
@@ -355,7 +355,11 @@ function groupTimes(pass) {
   t.host = Math.max(pass.seconds - (pass.device_seconds || 0), 0);
   return t;
 }
-const groupName = (g, pass) => g.key === "host" && pass.device_seconds == null ? "host CPU" : g.name;
+const onStick = () => !!(state && state.loaded && state.loaded.device === "MYRIAD");
+function groupName(g, pass) {  // the CPU plugin has neither SHAVE cores nor a USB link
+  if (g.key === "host") return pass.device_seconds == null ? "host CPU" : onStick() ? g.name : "Python and data copies";
+  return g.key === "shave" && !onStick() ? "matmuls" : g.name;
+}
 
 const STARTERS = [
   ["Repeat this list exactly, then add one more color: red, orange, yellow, green, blue, indigo.", "Copies text from the chat, so guessing ahead pays off"],
@@ -678,6 +682,7 @@ function onLoaded(info) {
   clearThread();  // a new model starts a new conversation on the server
   passes = []; temps = []; showLive(false);
   $("spec-name").textContent = info && info.drafter ? info.drafter : "off";
+  $("temp-readout").hidden = !(info && info.device === "MYRIAD");  // only the stick has a sensor to read
   buildLayers(info);
 }
 
@@ -789,7 +794,7 @@ function drawScope() {
     scopeBars.push({ x0: x - 1, x1: x + slot - 1, p });
   });
   const last = passes[passes.length - 1];
-  $("scope-note").textContent = last && last.device_seconds != null ? `stick busy ${(100 * last.device_seconds / last.seconds).toFixed(0)}% of the last` : "newest on the right";
+  $("scope-note").textContent = last && last.device_seconds != null ? `${onStick() ? "stick" : "plugin"} busy ${(100 * last.device_seconds / last.seconds).toFixed(0)}% of the last` : "newest on the right";
 }
 function showTip(ev, text) { const t = $("tip"); t.textContent = text; t.style.display = "block"; t.style.left = `${Math.min(ev.clientX + 14, innerWidth - 300)}px`; t.style.top = `${ev.clientY + 14}px`; }
 function hideTip() { $("tip").style.display = "none"; }
