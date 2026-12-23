@@ -30,6 +30,28 @@ which run on the stick if one is plugged in, on OpenVINO's CPU plugin if it's
 installed, and are skipped otherwise. CI runs both commands on Linux with the CPU
 plugin, and `stickllm --check` in a separate install without torch.
 
+`tests/test_examples.py` runs the examples as a reader would, including the backend
+plugin's own test; the speculative decoding example needs OpenVINO's CPU plugin and
+downloads SmolLM2 360M.
+
+## Where things are
+
+| path | what it does |
+|---|---|
+| `stickllm/backends/` | the backend contract and registry; `cpu.py`, the smallest backend |
+| `stickllm/backends/openvino/` | the stick (`myriad`) and `openvino-cpu`: graphs, resident and streamed engines, compute-unit routing |
+| `stickllm/check.py` | `stickllm --check`: tiny checkpoints of every architecture, and the check every backend has to pass |
+| `stickllm/weights.py` | safetensors reader (no torch), `ModelConfig` for every family, weight folding, RoPE scaling |
+| `stickllm/reference.py` | the float32 numpy decode step every backend is checked against |
+| `stickllm/quant.py`, `calibrate.py` | int8/int4 quantization, the Q4_0 grid, gain splits; FP16 value ranges |
+| `stickllm/chat.py`, `speculate.py` | chat templates, sampling, multi-turn cache reuse; prompt lookup and draft models |
+| `stickllm/models.py` | the model list, with LMArena ratings and draft pairs |
+| `stickllm/__main__.py`, `demo.py`, `demo.html` | the terminal chat, and the pop-up demo's server and page |
+| `docs/`, `examples/` | the guides, and examples that run as they are |
+| `tests/`, `tests/openvino/` | the shared code's tests and the backend check; the OpenVINO backends' own tests |
+| `scripts/` | the reference against transformers on real checkpoints, what quantization costs |
+| `scripts/myriad/`, `patches/` | the stick's setup and OpenVINO 2022.3 build with its fixes, benchmarks and probes |
+
 ## Adding a model
 
 Add an entry to `MODELS` in `stickllm/models.py`. If its architecture is new, teach

@@ -65,8 +65,10 @@ and host"}`.
 
 ## A skeleton
 
-`stickllm/backends/cpu.py` is a complete backend in 24 lines. A device backend in its own
-package looks like this (`mychip_runtime` stands in for your hardware's Python API):
+`stickllm/backends/cpu.py` is a complete backend in 24 lines, and
+[examples/backend-plugin](../examples/backend-plugin/) is one in its own package, with
+its test, that installs and passes `stickllm --check` as it is. A device backend in its
+own package looks like this (`mychip_runtime` stands in for your hardware's Python API):
 
 ```
 mychip-stickllm/

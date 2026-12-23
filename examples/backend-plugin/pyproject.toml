@@ -1,0 +1,20 @@
+[project]
+name = "stickllm-fp16"
+version = "0.1.0"
+description = "An example stickllm backend: the float32 reference with FP16 weights"
+requires-python = ">=3.10"
+dependencies = ["stickllm @ git+https://github.com/stephenoffer/llm-on-a-stick"]
+
+# How stickllm finds the backend: name = "module:class".
+[project.entry-points."stickllm.backends"]
+numpy-fp16 = "stickllm_fp16:Fp16"
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["stickllm_fp16"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

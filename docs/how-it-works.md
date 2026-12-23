@@ -187,6 +187,23 @@ Llama 3.2 1B reply took 10 passes and 98 s instead of 17 passes and 138 s, word 
 word the same. In the demo, Qwen3 0.6B averaged 2.5 tokens per pass on a reply that
 repeated a list.
 
+## Limitations
+
+- Streamed models are slow: every pass uploads all the weights, so a 1B model in int4
+  makes about one pass every 4 to 6 seconds. Speculative decoding helps most when the
+  reply repeats text.
+- The context is fixed when the graph compiles (`--context`; the demo offers 128 to 1024
+  tokens). The KV cache crosses USB with every pass. Gemma 3 270M and 1B are limited to
+  their 512-token attention window, and Phi-3.5 and Phi-4 mini to LongRoPE's original
+  length.
+- int4 costs small models real accuracy: the float32 model's top token survives at 71%
+  to 89% of positions. int8 is close to lossless but doubles the upload, and int8 Llama
+  3.2 1B doesn't compile for the stick.
+- The resident engine runs prompts one token per step: a second graph that batched the
+  prompt would need its own copy of the weights, and two copies don't fit in 512 MB.
+- Only one process can use the stick at a time. If it stops responding after a crash,
+  unplug it and plug it back in.
+
 ## The tests
 
 ```bash
@@ -217,6 +234,8 @@ repeated a list.
 - `test_chat.py`: cache reuse between turns, dropping old turns when the context fills.
 - `test_demo.py`: the demo server refuses requests without the session cookie, from
   another `Host` or `Origin`, and rejects bad input; a chat turn streams through it.
+- `test_examples.py`: the examples run and print what they promise, and the example
+  backend plugin passes its own test.
 
 Tests that need OpenVINO run on the stick if one is plugged in, and on OpenVINO's CPU
 plugin if the installed OpenVINO has one; without OpenVINO they're skipped.

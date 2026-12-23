@@ -25,7 +25,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
-          key: hf-${{ hashFiles('stickllm/models.py', 'tests/conftest.py') }}
+          key: hf-${{ hashFiles('stickllm/models.py', 'tests/conftest.py', 'examples/*.py') }}
           restore-keys: hf-
       - name: Test
         run: .venv/bin/python -m pytest -q -rs
@@ -46,3 +46,9 @@ jobs:
           if .venv/bin/python -c "import torch" 2>/dev/null; then echo "torch got installed"; exit 1; fi
           .venv/bin/stickllm --devices
           .venv/bin/stickllm --check --device cpu
+      - name: Check the example plugin, installed from its own package
+        run: |
+          # --no-deps: keep this commit's stickllm instead of the plugin's git dependency
+          uv pip install --python .venv/bin/python --no-deps ./examples/backend-plugin
+          .venv/bin/stickllm --devices | grep numpy-fp16
+          .venv/bin/stickllm --check --device numpy-fp16

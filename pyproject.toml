@@ -39,7 +39,7 @@ stickllm-demo = "stickllm.demo:main"
 
 [project.urls]
 Homepage = "https://github.com/stephenoffer/llm-on-a-stick"
-Documentation = "https://github.com/stephenoffer/llm-on-a-stick#readme"
+Documentation = "https://github.com/stephenoffer/llm-on-a-stick/tree/main/docs"
 
 [build-system]
 requires = ["setuptools>=64"]
