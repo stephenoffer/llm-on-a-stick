@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 from stickllm.chat import Conversation, load_chat, sample, token_probs
-from stickllm.cpu import CpuLlama
+from stickllm.reference import ReferenceEngine
 from stickllm.speculate import ModelDrafter, NgramDrafter, ngram_draft
 from stickllm.weights import load_model
 
@@ -51,7 +51,7 @@ def smollm(model_dir):
 
 def chat(smollm, block, drafter=None):
     config, weights, tokenizer, template = smollm
-    engine = BlockReference(CpuLlama(config, weights, 256), block)
+    engine = BlockReference(ReferenceEngine(config, weights, 256), block)
     conversation = Conversation(engine, tokenizer, template, temperature=0, drafter=drafter)
     details = [data[2] for event, *data in conversation.ask(PROMPT, 48) if event == "token"]
     reply = "".join(piece for detail in details for piece, _ in detail["pieces"])
@@ -75,7 +75,7 @@ def test_prompt_lookup_says_exactly_the_same(smollm, plain):
 
 def test_a_draft_model_says_exactly_the_same(smollm, plain):
     config, weights, tokenizer, template = smollm
-    drafter = ModelDrafter(CpuLlama(config, weights, 256), tokenizer, template, "the same model")
+    drafter = ModelDrafter(ReferenceEngine(config, weights, 256), tokenizer, template, "the same model")
     reply, counts = chat(smollm, 8, drafter)
     assert reply == plain
     assert counts["accepted"] >= 0.9 * counts["drafted"]  # the target itself guessing: nearly always right

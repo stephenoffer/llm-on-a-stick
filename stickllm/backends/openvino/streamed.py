@@ -34,20 +34,20 @@ int4's 1/8). Quantization-aware trained checkpoints (qat) keep their raw weights
 on the Q4_0 grid they were trained for.
 """
 
-import hashlib
 import time
 from dataclasses import replace
-from pathlib import Path
 
 import numpy as np
 
-from . import calibrate, chat, cpu, graph, quant, weights as weights_module
-from .graph import BLOB_DIR, F16, MASK_VALUE, _i64, device_options, export_blob, op, ov, stage_seconds, tiled_vectors
-from .quant import dequantize, pack_int4, parse_format, quantize, split_gain, unpack_int4
-from .weights import (input_gains, layer_linears, layer_table, layer_vectors, linear_weights, load_model,
-                      rope_cos_sin, rope_tables)
+from ... import backends, calibrate, chat, quant, reference, weights as weights_module
+from ...quant import dequantize, pack_int4, parse_format, quantize, split_gain, unpack_int4
+from ...weights import (input_gains, layer_linears, layer_table, layer_vectors, linear_weights, load_model,
+                        rope_cos_sin, rope_tables)
+from .. import Engine, cache_key
+from . import graph
+from .graph import (F16, MASK_VALUE, MATMULS, _i64, device_options, export_blob, op, ov, stage_seconds,
+                    tiled_vectors)
 
-MATMULS = ("qkv", "o", "gate_up", "down")
 INPUT_SCALED = ("qkv", "gate_up")  # read a norm's output; take {name}_in
 
 
@@ -210,18 +210,14 @@ def block_mask(config, start, block, max_len):
 
 
 def _cache_key(model_dir, config, *extra):
-    key = hashlib.sha256()
-    for module in (calibrate, chat, cpu, graph, quant, weights_module):
-        key.update(Path(module.__file__).read_bytes())
-    key.update(Path(__file__).read_bytes())
-    key.update(repr((config,) + extra).encode())
-    for shard in sorted(Path(model_dir).glob("*.safetensors")):
-        key.update(f"{shard.name}:{shard.stat().st_size}".encode())
-    return key.hexdigest()[:12]
+    from . import streamed  # this module's code shapes the packed weights too
+
+    modules = (calibrate, chat, reference, graph, quant, weights_module, streamed)
+    return cache_key(config, *extra, model_dir=model_dir, modules=modules)
 
 
-class StreamedLlama:
-    """A Llama whose layers run one after another on the stick, weights streamed.
+class StreamedEngine(Engine):
+    """A model whose layers run one after another on the stick, weights streamed.
 
     `step(token, position)` and `run(tokens, start)` match the other engines;
     `run` takes up to `block` tokens per upload of the weights. After each pass,
@@ -248,7 +244,7 @@ class StreamedLlama:
         self.embed = weights["embed_tokens.weight"]
         self.lm_head = linears.pop("lm_head")  # float32 on the host
 
-        packed_path = BLOB_DIR / f"weights-{weight_format}-{_cache_key(model_dir, c, bits, group, qat)}.npz"
+        packed_path = backends.CACHE_DIR / f"weights-{weight_format}-{_cache_key(model_dir, c, bits, group, qat)}.npz"
         if packed_path.exists():
             log("loading the quantized weights from the cache")
             stored = np.load(packed_path)
@@ -277,14 +273,14 @@ class StreamedLlama:
                     layer[f"{name}_codes"], layer[f"{name}_scales"], layer[f"{name}_unscale"] = pack_matmul(
                         weight, bits, group or weight.shape[1], shift, grid)
                 self.layers.append(layer)
-            BLOB_DIR.mkdir(exist_ok=True)
+            backends.CACHE_DIR.mkdir(parents=True, exist_ok=True)
             np.savez(packed_path, residual_scale=np.float32(c.residual_scale),
                      **{f"{i}.{k}": a for i, layer in enumerate(self.layers) for k, a in layer.items()})
         self.vectors = layer_vectors(c, weights)  # with the residual scale
         del linears, weights
 
         options = device_options(device, profile)
-        blob = BLOB_DIR / f"layer-{device.lower()}-{weight_format}-b{block}-ctx{max_len}-{_cache_key(model_dir, c, bits, group, block, max_len)}.blob"
+        blob = backends.CACHE_DIR / f"layer-{device.lower()}-{weight_format}-b{block}-ctx{max_len}-{_cache_key(model_dir, c, bits, group, block, max_len)}.blob"
         if blob.exists() and not profile:  # an imported blob reports no per-stage times
             log("loading the compiled layer graph from the cache")
             compiled = self.core.import_model(blob.read_bytes(), device, options)
@@ -320,11 +316,11 @@ class StreamedLlama:
         self.weight_bytes_per_pass = sum(layer[n].nbytes for layer in self.layers for n in weight_names)
         per_layer = sum(a.nbytes for name, a in self._bound[0].items() if name not in weight_names)
         per_layer += self.h.nbytes + self.mask.nbytes + self.h.nbytes + 2 * c.kv_heads * block * c.head_dim * 2  # + outputs
-        self.usb_bytes_per_step = self.weight_bytes_per_pass + c.layers * per_layer
+        self.link_bytes_per_pass = self.weight_bytes_per_pass + c.layers * per_layer
 
     def effective_linears(self):
         """The float32 weights the device multiplies by, with each {matmul}_in folded
-        back in, plus lm_head: a CpuLlama(self.config, weights, ..., these) computes
+        back in, plus lm_head: a ReferenceEngine(self.config, weights, ..., these) computes
         what the stick should, up to FP16 arithmetic."""
         bits, _ = parse_format(self.weight_format)
         linears = {"lm_head": self.lm_head}
@@ -358,9 +354,10 @@ class StreamedLlama:
             layer_start = time.perf_counter()
             for name, tensor in tensors.items():
                 self.request.set_tensor(name, tensor)
+            infer_start = time.perf_counter()
             self.request.infer()
             if self.profile:
-                device_seconds += stage_seconds(self.request, stages)
+                device_seconds += stage_seconds(self.request, stages, time.perf_counter() - infer_start)
             layer_seconds.append(time.perf_counter() - layer_start)
             if self.on_layer:
                 self.on_layer(i, layer_seconds[-1])
@@ -371,10 +368,10 @@ class StreamedLlama:
         rows = self.h[:n] if all_logits else self.h[n - 1:n]
         rows = rows.astype(np.float32)
         rows = rows / np.sqrt(np.mean(rows * rows, axis=1, keepdims=True) + c.residual_eps)
-        logits = cpu.softcap(rows @ self.lm_head.T, c.final_softcap)
+        logits = reference.softcap(rows @ self.lm_head.T, c.final_softcap)
         logits = logits if all_logits else logits[0]
         self.last_pass = {
-            "seconds": time.perf_counter() - pass_start, "tokens": n, "usb_bytes": self.usb_bytes_per_step,
+            "seconds": time.perf_counter() - pass_start, "tokens": n, "link_bytes": self.link_bytes_per_pass,
             "layer_seconds": layer_seconds, "device_seconds": device_seconds if self.profile else None,
             "stages": stages,
         }
@@ -386,3 +383,11 @@ class StreamedLlama:
     def temperature(self):
         """Die temperature of the Myriad X in degrees Celsius (None off the stick)."""
         return float(self.core.get_property(self.device, "DEVICE_THERMAL")) if self.device == "MYRIAD" else None
+
+    def describe(self):
+        c = self.config
+        return {"mode": "streamed", "weights": self.weight_format, "block": self.block, "load_seconds": self.load_seconds,
+                "device_name": self.core.get_property(self.device, "FULL_DEVICE_NAME"),
+                "link_bytes": self.link_bytes_per_pass, "weight_bytes": self.weight_bytes_per_pass,
+                "notes": [f"one layer graph, run {c.layers}x per pass, {self.block} tokens per pass; "
+                          f"{self.weight_bytes_per_pass / 1e6:.0f} MB of weights sent per pass"]}

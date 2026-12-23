@@ -4,12 +4,16 @@ stick (MYRIAD, OpenVINO 2022.3) or the CPU plugin of a recent OpenVINO."""
 
 import numpy as np
 import pytest
-from stickllm.chat import encode, load_chat
-from stickllm.cpu import CpuLlama
-from stickllm.graph import MASK_VALUE, ov
-from stickllm.quant import parse_format
-from stickllm.stream import StreamedLlama, block_mask, block_rope, unpack_matmul
-from stickllm.weights import ModelConfig, load_model, rope_cos_sin, rope_tables
+
+pytest.importorskip("openvino")
+
+from stickllm.backends import STAGES  # noqa: E402
+from stickllm.backends.openvino.graph import MASK_VALUE, ov  # noqa: E402
+from stickllm.backends.openvino.streamed import StreamedEngine, block_mask, block_rope, unpack_matmul  # noqa: E402
+from stickllm.chat import encode, load_chat  # noqa: E402
+from stickllm.quant import parse_format  # noqa: E402
+from stickllm.reference import ReferenceEngine  # noqa: E402
+from stickllm.weights import ModelConfig, load_model, rope_cos_sin, rope_tables  # noqa: E402
 
 DEVICES = [d for d in ("MYRIAD", "CPU") if d in ov.Core().available_devices]
 CONTEXT, BLOCK, NEW_TOKENS = 64, 4, 8
@@ -34,7 +38,7 @@ def test_block_mask_is_causal_over_past_and_block():
 
 def test_folded_query_key_gains_equal_a_gain_after_the_norm():
     """block_rope's cos/sin with the gains folded in must equal rope(gain * x)."""
-    from stickllm.cpu import rotate_half
+    from stickllm.reference import rotate_half
 
     config = ModelConfig(hidden=8, layers=1, heads=1, kv_heads=1, head_dim=8, ffn=8, vocab=4, eps=1e-5,
                          rope_theta=1e4, qk_norm=True, rotary_dim=6)
@@ -53,10 +57,10 @@ def test_folded_query_key_gains_equal_a_gain_after_the_norm():
 @pytest.mark.parametrize("device", DEVICES or [pytest.param("none", marks=pytest.mark.skip("no OpenVINO device"))])
 @pytest.mark.parametrize("weight_format", ["int8", "int4"])
 def test_matches_cpu_reference(model_dir, device, weight_format):
-    engine = StreamedLlama(model_dir, max_len=CONTEXT, weight_format=weight_format, block=BLOCK,
+    engine = StreamedEngine(model_dir, max_len=CONTEXT, weight_format=weight_format, block=BLOCK,
                            device=device, log=lambda _: None)
     _, weights = load_model(model_dir)
-    reference = CpuLlama(engine.config, weights, CONTEXT, dequantized(engine))  # with its residual scale
+    reference = ReferenceEngine(engine.config, weights, CONTEXT, dequantized(engine))  # with its residual scale
     tokenizer, template = load_chat(model_dir)
     tokens = encode(tokenizer, template.format([("user", "What is the capital of France?")]))
 
@@ -85,16 +89,21 @@ def test_matches_cpu_reference(model_dir, device, weight_format):
 @pytest.mark.parametrize("device", DEVICES or [pytest.param("none", marks=pytest.mark.skip("no OpenVINO device"))])
 def test_last_pass_reports_timings(model_dir, device):
     for load in ("first", "cached"):  # a graph imported from the cache would report one "UNKNOWN" stage
-        engine = StreamedLlama(model_dir, max_len=CONTEXT, weight_format="int4", block=BLOCK, device=device,
+        engine = StreamedEngine(model_dir, max_len=CONTEXT, weight_format="int4", block=BLOCK, device=device,
                                log=lambda _: None, profile=True)
         finished = []
         engine.on_layer = lambda index, seconds, finished=finished: finished.append(index)
         engine.run([1, 2, 3], 0)
         last = engine.last_pass
         assert finished == list(range(engine.config.layers)) and len(last["layer_seconds"]) == engine.config.layers
-        assert last["tokens"] == 3 and last["usb_bytes"] == engine.usb_bytes_per_step
-        assert 0 < last["device_seconds"] <= last["seconds"] and last["stages"], load
-        assert not any(stage.startswith("UNKNOWN") for stage in last["stages"]), (load, last["stages"])
+        assert last["tokens"] == 3 and last["link_bytes"] == engine.link_bytes_per_pass
+        assert 0 < last["device_seconds"] <= last["seconds"], load
+        assert set(last["stages"]) <= set(STAGES), last["stages"]
+        # a graph imported from the cache once reported a single "UNKNOWN" stage instead of the real ones
+        assert "matmul" in last["stages"] or "matmul_hw" in last["stages"], (load, last["stages"])
+        info = engine.describe()
+        assert info["mode"] == "streamed" and info["weights"] == "int4" and info["block"] == BLOCK
+        assert info["link_bytes"] == engine.link_bytes_per_pass > info["weight_bytes"] > 0
         del engine
 
 
@@ -102,7 +111,7 @@ def test_last_pass_reports_timings(model_dir, device):
 @pytest.mark.parametrize("shift", [0, 6])
 def test_pack_matmul_round_trips(weight_format, shift):
     from stickllm.quant import dequantize, quantize
-    from stickllm.stream import pack_matmul
+    from stickllm.backends.openvino.streamed import pack_matmul
 
     bits, group = parse_format(weight_format)
     w = np.random.default_rng(0).standard_normal((96, 256)).astype(np.float32) * 0.05
@@ -116,7 +125,7 @@ def test_pack_matmul_round_trips(weight_format, shift):
 def test_shift_lifts_tiny_scales_out_of_the_subnormals():
     """The Myriad flushes FP16 subnormals to zero: a row whose scale is one vanishes."""
     from stickllm.calibrate import output_shift
-    from stickllm.stream import pack_matmul
+    from stickllm.backends.openvino.streamed import pack_matmul
 
     w = np.random.default_rng(0).standard_normal((64, 128)).astype(np.float32) * 1e-3  # scales ~3e-5
     _, unshifted, _ = pack_matmul(w, 8, 128)
@@ -124,3 +133,23 @@ def test_shift_lifts_tiny_scales_out_of_the_subnormals():
     output_range = float(np.abs(w).sum(1).max())  # bounds |w @ x| for |x| <= 1
     _, scales, _ = pack_matmul(w, 8, 128, output_shift(output_range))
     assert scales.min() >= 2.0 ** -14
+
+
+def test_stage_times_never_exceed_the_infer_call():
+    """The CPU plugin's node timers overlap (threads); the Myriad's run one after another."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from stickllm.backends.openvino.graph import stage_seconds
+
+    def request(*nodes):
+        infos = [SimpleNamespace(status=ov.ProfilingInfo.Status.EXECUTED, node_type=kind, exec_type=exec_type,
+                                 real_time=timedelta(seconds=seconds)) for kind, exec_type, seconds in nodes]
+        return SimpleNamespace(get_profiling_info=lambda: infos)
+
+    nodes = [("MatMul", "jit_f32", 0.006), ("Softmax", "ref_f32", 0.002), ("<Receive-Tensor>", "", 9.0)]
+    overlapping, sequential = {}, {}
+    assert stage_seconds(request(*nodes), overlapping, infer_seconds=0.004) == pytest.approx(0.004)
+    assert overlapping == pytest.approx({"matmul": 0.003, "norm": 0.001})  # proportions kept
+    assert stage_seconds(request(*nodes), sequential, infer_seconds=0.010) == pytest.approx(0.008)
+    assert sequential == pytest.approx({"matmul": 0.006, "norm": 0.002})  # the rest was the transfer

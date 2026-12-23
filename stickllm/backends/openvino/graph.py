@@ -16,7 +16,7 @@ Two things the Myriad X needs that a straight port gets wrong:
 * The Myriad's hardware matmul engine accumulates in FP16 and the plugin scales
   each layer's weights up by 2**shift, chosen from the weights alone, to keep
   precision. On the attention-sink token a few down projections then overflow
-  (25936 * 8 > 65504) and saturate. calibrate.py finds those layers and the
+  (25936 * 8 > 65504) and saturate. routing.py finds those layers and the
   engine runs them on the SHAVE vector cores instead (MYRIAD_HW_BLACK_LIST).
 
 Every gain and scale that precedes a matmul is folded into its weights, so a
@@ -26,11 +26,11 @@ normalized query/key heads and after Gemma's output norms, GELU (written with a
 sigmoid) and Gemma 2's tanh soft-caps.
 """
 
-from pathlib import Path
+import re
 
 import numpy as np
 
-from .weights import rope_tables, rotate_half_matrix
+from ...weights import rope_tables, rotate_half_matrix
 
 try:  # OpenVINO 2022.3, the last release with the Myriad plugin
     import openvino.runtime as ov
@@ -40,10 +40,9 @@ except ImportError:  # 2025+, used to check graphs on the CPU plugin
     from openvino import opset8 as op
 
 F16 = np.float16
+MATMULS = ("qkv", "o", "gate_up", "down")  # each layer's matmuls, named l{i}_{name} in the graphs
 MASK_VALUE = -30000.0  # additive mask; finite so FP16 softmax never sees inf - inf
 
-
-BLOB_DIR = Path(__file__).resolve().parent.parent / "blobs"
 # Recover a stick left booted by a process that died without closing it. Needs
 # patches/0001-myriad-honor-force-reset.patch; stock 2022.3 ignores the option.
 RESET = {"MYRIAD_ENABLE_FORCE_RESET": "YES"}
@@ -68,24 +67,46 @@ def device_options(device, profile=False, **myriad):
     return options
 
 
-def stage_seconds(request, into):
-    """Add the last infer's device compute time per stage type to `into`; return the total.
+def stage_of(node_type, exec_type):
+    """The backends.STAGES bucket of a profiled stage. The Myriad marks the stages
+    its neural compute engine runs "HwOp"; the rest run on the SHAVE vector cores."""
+    if "HwOp" in exec_type:
+        return "matmul_hw"
+    kind = node_type.lower()
+    if re.search("gemm|fullyconnected|matmul|conv", kind):
+        return "matmul"
+    if re.search("floor|power|convert", kind):  # rebuilding FP16 weights from int4 or int8 codes
+        return "unpack"
+    if re.search("softmax|mvn|normal", kind):
+        return "norm"
+    return "elementwise"
 
-    Stages the Myriad runs on its neural compute engine are marked " · NCE";
-    the rest run on the SHAVE vector cores. The "<Receive-Tensor>" timers are
-    left out: on a streamed Llama 3.2 1B pass they add up to 10 s of a 5.6 s
-    pass, so they overlap and are not wall time, while the compute stages (3.5 s)
-    plus the upload at the measured 263 MB/s (2.1 s) account for the whole pass.
+
+def stage_seconds(request, into, infer_seconds):
+    """Add the last infer's device time per backends.STAGES bucket to `into`; return the total.
+
+    The Myriad runs its stages one after another, so their times add up to the
+    time it was busy. The "<Receive-Tensor>" timers are left out: on a streamed
+    Llama 3.2 1B pass they add up to 10 s of a 5.6 s pass, so they overlap and
+    are not wall time, while the compute stages (3.5 s) plus the upload at the
+    measured 263 MB/s (2.1 s) account for the whole pass.
+
+    The CPU plugin runs nodes on several threads at once: one layer that took
+    1.9 ms reported 10.6 ms of node time. A device can't be busy for longer than
+    the infer call took (`infer_seconds`), so overlapping times are scaled down
+    to fit it, keeping their proportions.
     """
-    total = 0.0
+    times = {}
     for info in request.get_profiling_info():
         if info.status != ov.ProfilingInfo.Status.EXECUTED or info.node_type == "<Receive-Tensor>":
             continue
-        seconds = info.real_time.total_seconds()
-        key = info.node_type + (" · NCE" if "HwOp" in info.exec_type else "")
-        into[key] = into.get(key, 0.0) + seconds
-        total += seconds
-    return total
+        key = stage_of(info.node_type, info.exec_type)
+        times[key] = times.get(key, 0.0) + info.real_time.total_seconds()
+    total = sum(times.values())
+    fit = min(1.0, infer_seconds / total) if total else 1.0
+    for key, seconds in times.items():
+        into[key] = into.get(key, 0.0) + seconds * fit
+    return total * fit
 
 
 def export_blob(compiled):

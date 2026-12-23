@@ -8,10 +8,13 @@ greedy continuation, so a disagreement at one position cannot derail the rest.
 
 import numpy as np
 import pytest
-from stickllm.chat import encode, load_chat
-from stickllm.cpu import CpuLlama
-from stickllm.graph import ov
-from stickllm.weights import load_model
+
+pytest.importorskip("openvino")
+
+from stickllm.backends.openvino.graph import ov  # noqa: E402
+from stickllm.chat import encode, load_chat  # noqa: E402
+from stickllm.reference import ReferenceEngine  # noqa: E402
+from stickllm.weights import load_model  # noqa: E402
 
 DEVICES = [d for d in ("MYRIAD", "CPU") if d in ov.Core().available_devices]
 
@@ -32,10 +35,10 @@ def cosine(a, b):
 
 @pytest.mark.parametrize("device", DEVICES or [pytest.param("none", marks=pytest.mark.skip("no OpenVINO device"))])
 def test_stick_tracks_reference(model_dir, device):
-    from stickllm.stick import StickLlama
+    from stickllm.backends.openvino.resident import ResidentEngine
 
-    stick = StickLlama(model_dir, max_len=CONTEXT, device=device, log=lambda message: None)
-    cpu = CpuLlama(*load_model(model_dir), max_len=CONTEXT)
+    stick = ResidentEngine(model_dir, max_len=CONTEXT, device=device, log=lambda message: None)
+    cpu = ReferenceEngine(*load_model(model_dir), max_len=CONTEXT)
     tokenizer, template = load_chat(model_dir)
     tokens = encode(tokenizer, template.format([("user", PROMPT)]))
     cosines, agree = [], []

@@ -1,13 +1,14 @@
-"""Float32 numpy implementation of one decode step: the reference the stick is
-checked against, and the host side of the demo.
+"""Float32 numpy implementation of one decode step: the reference every backend
+is checked against, and the engine of the "cpu" backend.
 
-It multiplies by the same folded matrices the device graph uses
-(weights.linear_weights), so swapping in quantized ones measures exactly what
-quantization costs on the stick.
+It multiplies by the same folded matrices the device graphs use
+(weights.linear_weights), so swapping in dequantized ones measures exactly what
+quantization costs on a device.
 """
 
 import numpy as np
 
+from .backends import Engine
 from .weights import layer_table, layer_vectors, linear_weights, rope_cos_sin, rope_tables
 
 
@@ -27,7 +28,8 @@ def rotate_half(x, rotary_dim):
 
 def activate(gate, kind):
     if kind == "gelu_tanh":  # GELU's tanh approximation, as Gemma uses
-        return 0.5 * gate * (1 + np.tanh(np.sqrt(2 / np.pi) * (gate + 0.044715 * gate ** 3)))
+        # a numpy float64 constant would turn float32 activations into float64 under numpy 2's promotion rules
+        return 0.5 * gate * (1 + np.tanh(np.float32(np.sqrt(2 / np.pi)) * (gate + 0.044715 * gate ** 3)))
     return 0.5 * gate * (1 + np.tanh(0.5 * gate))  # gate * sigmoid(gate), without exp overflow
 
 
@@ -35,7 +37,7 @@ def softcap(x, cap):
     return cap * np.tanh(x / cap) if cap else x
 
 
-class CpuLlama:
+class ReferenceEngine(Engine):
     def __init__(self, config, weights, max_len, linears=None):
         """`linears` replaces linear_weights(config, weights) in float32, e.g. with
         dequantized matrices; the embedding and per-layer vectors still come from `weights`."""
@@ -109,3 +111,6 @@ class CpuLlama:
         logits = L["lm_head"] @ rms_norm(h, c.residual_eps)
         seen("lm_head", logits)
         return softcap(logits, c.final_softcap)
+
+    def describe(self):
+        return {"mode": "host", "weights": "float32"}

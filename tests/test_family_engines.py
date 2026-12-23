@@ -5,12 +5,15 @@ the CPU plugin of a recent OpenVINO. The models are tests/families.py's tiny one
 import numpy as np
 import pytest
 
-from stickllm import stick, stream
-from stickllm.cpu import CpuLlama
-from stickllm.graph import ov
-from stickllm.weights import load_model
+pytest.importorskip("openvino")
 
-from families import FAMILIES, build
+from stickllm import backends  # noqa: E402
+from stickllm.backends.openvino import resident, streamed  # noqa: E402
+from stickllm.backends.openvino.graph import ov  # noqa: E402
+from stickllm.reference import ReferenceEngine  # noqa: E402
+from stickllm.weights import load_model  # noqa: E402
+
+from families import FAMILIES
 from test_stream import dequantized
 
 DEVICES = [d for d in ("MYRIAD", "CPU") if d in ov.Core().available_devices]
@@ -20,16 +23,9 @@ needs_device = pytest.mark.parametrize(
     "device", DEVICES or [pytest.param("none", marks=pytest.mark.skip("no OpenVINO device"))])
 
 
-@pytest.fixture(scope="module")
-def checkpoints(tmp_path_factory, model_dir):
-    root = tmp_path_factory.mktemp("families")
-    return {family: build(family, root / family, model_dir) and root / family for family in FAMILIES}
-
-
 @pytest.fixture(autouse=True)
-def private_blobs(tmp_path, monkeypatch):
-    monkeypatch.setattr(stick, "BLOB_DIR", tmp_path)
-    monkeypatch.setattr(stream, "BLOB_DIR", tmp_path)
+def private_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(backends, "CACHE_DIR", tmp_path)
 
 
 def cosines(got, want):
@@ -39,10 +35,10 @@ def cosines(got, want):
 @needs_device
 @pytest.mark.parametrize("family", FAMILIES)
 def test_streamed_engine(checkpoints, family, device):
-    engine = stream.StreamedLlama(checkpoints[family], max_len=CONTEXT, weight_format="int8", block=BLOCK,
+    engine = streamed.StreamedEngine(checkpoints[family], max_len=CONTEXT, weight_format="int8", block=BLOCK,
                                   device=device, log=lambda _: None)
     _, weights = load_model(checkpoints[family])
-    reference = CpuLlama(engine.config, weights, CONTEXT, dequantized(engine))  # with its residual scale
+    reference = ReferenceEngine(engine.config, weights, CONTEXT, dequantized(engine))  # with its residual scale
     want = [reference.step(t, p) for p, t in enumerate(TOKENS)]
     got = []
     for start in range(0, len(TOKENS), BLOCK):
@@ -54,8 +50,8 @@ def test_streamed_engine(checkpoints, family, device):
 @needs_device
 @pytest.mark.parametrize("family", FAMILIES)
 def test_resident_engine(checkpoints, family, device):
-    engine = stick.StickLlama(checkpoints[family], max_len=CONTEXT, device=device, log=lambda _: None)
-    reference = CpuLlama(*load_model(checkpoints[family]), max_len=CONTEXT)
+    engine = resident.ResidentEngine(checkpoints[family], max_len=CONTEXT, device=device, log=lambda _: None)
+    reference = ReferenceEngine(*load_model(checkpoints[family]), max_len=CONTEXT)
     got, want = zip(*[(engine.step(t, p), reference.step(t, p)) for p, t in enumerate(TOKENS)])
     worst = min(cosines(got, want))
     assert worst > 0.999, f"{family} on {device}: worst cosine {worst:.5f}"

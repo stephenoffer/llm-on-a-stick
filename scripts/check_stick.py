@@ -1,10 +1,10 @@
-"""Run a model on the stick and check it against the float32 reference with the same weights.
+"""Run a model on a backend and check it against the float32 reference with the same weights.
 
-    .venv/bin/python scripts/check_stick.py --model qwen3-0.6b [--weights int4] [--device MYRIAD]
+    .venv/bin/python scripts/check_stick.py --model qwen3-0.6b [--weights int4] [--device myriad]
 
-The reference multiplies by the dequantized weights the stick receives, so what
-is left is the device's FP16 arithmetic; the full float32 model then shows what
-quantization costs on top. All three get a chat prompt, then the float32 model's
+The reference multiplies by the weights the device really uses (its dequantized
+ones, from Engine.effective_linears), so what is left is the device's arithmetic;
+the full float32 model then shows what quantization costs on top. All three get a chat prompt, then the float32 model's
 greedy continuation; prints logit cosines, top-1 agreement and seconds per pass.
 """
 
@@ -14,7 +14,7 @@ import time
 import numpy as np
 
 from stickllm.chat import encode, load_chat
-from stickllm.cpu import CpuLlama
+from stickllm.reference import ReferenceEngine
 from stickllm.models import MODELS, download, load_engine
 from stickllm.weights import load_model
 
@@ -23,24 +23,24 @@ PROMPT = "Write a haiku about a tiny computer that lives inside a USB stick."
 
 def reference_for(engine, model_dir, context):
     config, weights = load_model(model_dir)
-    if not hasattr(engine, "layers"):  # resident: FP16 weights, the float32 reference as it is
-        return CpuLlama(config, weights, context)
-    return CpuLlama(engine.config, weights, context, engine.effective_linears())  # its residual scale too
+    if not hasattr(engine, "effective_linears"):  # the checkpoint's own weights: the reference as it is
+        return ReferenceEngine(config, weights, context)
+    return ReferenceEngine(engine.config, weights, context, engine.effective_linears())  # its residual scale too
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", choices=MODELS, required=True)
     parser.add_argument("--weights", default="int4")
-    parser.add_argument("--device", default="MYRIAD")
+    parser.add_argument("--device", default="myriad", help="a backend from stickllm --devices")
     parser.add_argument("--new-tokens", type=int, default=24)
     args = parser.parse_args()
     context, block = 256, 8
     model_dir = download(args.model)
-    engine = load_engine(args.model, args.device, model_dir, context=context, weights=args.weights, block=block,
-                         log=lambda m: print(m, flush=True))
+    _, engine = load_engine(args.model, args.device, model_dir, context=context, weights=args.weights, block=block,
+                            log=lambda m: print(m, flush=True))
     reference = reference_for(engine, model_dir, context)
-    full = CpuLlama(*load_model(model_dir), context) if hasattr(engine, "layers") else reference
+    full = ReferenceEngine(*load_model(model_dir), context) if hasattr(engine, "effective_linears") else reference
     tokenizer, template = load_chat(model_dir)
     tokens = encode(tokenizer, template.format([("user", PROMPT)]))
     block = getattr(engine, "block", 1)
@@ -64,7 +64,7 @@ def main():
             best.append(full.step(token, position))
     cosines = [float(g @ w / np.linalg.norm(g) / np.linalg.norm(w)) for g, w in zip(got, want)]
     agree = np.mean([g.argmax() == w.argmax() for g, w in zip(got, want)])
-    print(f"{args.model} {args.weights if block > 1 else 'FP16'} on {args.device}: against the same weights, "
+    print(f"{args.model} {engine.describe().get('weights')} on {args.device}: against the same weights, "
           f"worst cosine {min(cosines):.5f} at position {int(np.argmin(cosines))}, top-1 agrees {agree:.1%}; "
           f"{np.median(seconds):.2f} s per pass", flush=True)
     if best:

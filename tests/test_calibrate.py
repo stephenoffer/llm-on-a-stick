@@ -4,7 +4,8 @@ are FP16 exponent fields minus 15 and the mean skips zeros (exponent -15)."""
 
 import numpy as np
 
-from stickllm.calibrate import FP16_MAX, HEADROOM, hw_blacklist, output_shift, plugin_weight_shift
+from stickllm.backends.openvino.routing import hw_blacklist, plugin_weight_shift
+from stickllm.calibrate import FP16_MAX, HEADROOM, output_shift
 
 
 def f16(*values):

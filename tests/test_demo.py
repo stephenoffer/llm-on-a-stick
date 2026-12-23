@@ -79,12 +79,12 @@ def test_bad_requests_are_rejected(server, cookie):
     port, _ = server
     origin = f"http://127.0.0.1:{port}"
     bad = [
-        ("/api/load", {"model": "nope", "device": "numpy"}),
+        ("/api/load", {"model": "nope", "device": "cpu"}),
         ("/api/load", {"model": "smollm2-135m", "device": "GPU"}),
-        ("/api/load", {"model": "smollm2-135m", "device": "numpy", "context": 100000}),
-        ("/api/load", {"model": "smollm2-135m", "device": "numpy", "weights": "int3"}),
-        ("/api/load", {"model": "qwen3-4b", "device": "numpy", "drafter": "oracle"}),
-        ("/api/load", {"model": "smollm2-135m", "device": "numpy", "drafter": "model"}),  # it has no draft model
+        ("/api/load", {"model": "smollm2-135m", "device": "cpu", "context": 100000}),
+        ("/api/load", {"model": "smollm2-135m", "device": "cpu", "weights": "int3"}),
+        ("/api/load", {"model": "qwen3-4b", "device": "cpu", "drafter": "oracle"}),
+        ("/api/load", {"model": "smollm2-135m", "device": "cpu", "drafter": "model"}),  # it has no draft model
         ("/api/ask", {"text": ""}),
         ("/api/ask", {"text": "hi", "temperature": 9}),
     ]
@@ -134,14 +134,14 @@ def test_chat_turn_on_the_reference(server, cookie):
     origin = f"http://127.0.0.1:{port}"
     events = Events(port, cookie)
     state = events.until("state")
-    assert {d["id"] for d in state["devices"]} >= {"numpy"}
+    assert {d["id"] for d in state["devices"]} >= {"cpu"}
     assert state["models"][0]["key"] == "smollm2-135m"
 
-    load = {"model": "smollm2-135m", "device": "numpy", "context": 128}
+    load = {"model": "smollm2-135m", "device": "cpu", "context": 128}
     assert status(port, "POST", "/api/load", cookie=cookie, origin=origin, body=load) == 204
     while not (state := events.until("state"))["loaded"] or state["busy"] != "idle":
         pass
-    assert state["loaded"]["kind"] == "reference"
+    assert state["loaded"]["mode"] == "host"
 
     ask = {"text": "What is the capital of France?", "temperature": 0, "max_new_tokens": 12}
     assert status(port, "POST", "/api/ask", cookie=cookie, origin=origin, body=ask) == 204

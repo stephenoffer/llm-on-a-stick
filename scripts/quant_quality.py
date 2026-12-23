@@ -19,7 +19,7 @@ import numpy as np
 
 from stickllm.calibrate import NEW_TOKENS, PROMPTS
 from stickllm.chat import encode, load_chat
-from stickllm.cpu import CpuLlama
+from stickllm.reference import ReferenceEngine
 from stickllm.models import MODELS, download
 from stickllm.quant import dequantize, parse_format, quantize
 from stickllm.weights import linear_weights, load_model
@@ -52,7 +52,7 @@ def main():
 
     sequences, ref_logits = [], []
     for prompt in PROMPTS:
-        cpu = CpuLlama(config, weights, max_len, reference)
+        cpu = ReferenceEngine(config, weights, max_len, reference)
         tokens = encode(tokenizer, template.format([("user", prompt)]))
         prompt_len = len(tokens)
         expected = [run(cpu, tokens)[-1]]
@@ -76,7 +76,7 @@ def main():
         seconds = time.perf_counter() - start
         agree, cosines, kls = [], [], []
         for (tokens, prompt_len), expected in zip(sequences, ref_logits):
-            got = run(CpuLlama(config, weights, max_len, quantized), tokens)[prompt_len - 1:]
+            got = run(ReferenceEngine(config, weights, max_len, quantized), tokens)[prompt_len - 1:]
             agree.append(got.argmax(-1) == expected.argmax(-1))
             cosines.append((got * expected).sum(-1) / np.linalg.norm(got, axis=-1) / np.linalg.norm(expected, axis=-1))
             p = log_softmax(expected.astype(np.float64))

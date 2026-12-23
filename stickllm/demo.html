@@ -18,11 +18,11 @@
   --classic-hover: #0a78c8;
   --energy: #00c7fd;         /* Intel Energy Blue: what is live right now */
   --danger: #f0a3a3;
-  /* device stages, validated on --panel (dark): fixed order, color follows the stage */
-  --s-shave: #00a6dc;
-  --s-nce: #d88a17;
+  /* device stages (backends.STAGES), validated on --panel (dark): fixed order, color follows the stage */
+  --s-matmul: #00a6dc;
+  --s-matmul_hw: #d88a17;
   --s-unpack: #e8578f;
-  --s-elt: #8d7cf2;
+  --s-elementwise: #8d7cf2;
   --s-norm: #72a830;
   --s-host: #5b6e88;
   --ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
@@ -142,7 +142,7 @@ h2 small { color: var(--muted); font-weight: 400; font-size: 12px; text-align: r
 .note { color: var(--faint); font-size: 12px; margin: 0; }
 .strip { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; height: 40px; }
 .strip .l { display: flex; flex-direction: column; justify-content: flex-end; background: var(--raised); border-radius: 2px; overflow: hidden; }
-.strip .l i { display: block; background: var(--s-shave); opacity: .55; height: 0; }
+.strip .l i { display: block; background: var(--s-matmul); opacity: .55; height: 0; }
 .strip .l.on { background: rgba(0,199,253,.22); }
 .strip .l.on i { background: var(--energy); opacity: 1; }
 .routes { display: grid; grid-template-columns: 50px minmax(0, 1fr); gap: 3px 8px; align-items: center; font-size: 11px; color: var(--muted); }
@@ -179,7 +179,7 @@ dialog::backdrop { background: rgba(3,8,15,.65); }
 .row.selected { background: rgba(0,104,181,.3); }
 .row .size { color: var(--muted); text-align: right; }
 .row .arena { display: flex; align-items: center; justify-content: flex-end; gap: 6px; color: var(--muted); }
-.row .arena i { height: 4px; border-radius: 2px; background: var(--s-shave); }
+.row .arena i { height: 4px; border-radius: 2px; background: var(--s-matmul); }
 .row .disk { width: 6px; height: 6px; border-radius: 50%; border: 1px solid var(--faint); justify-self: center; }
 .row .disk.on { background: var(--muted); border-color: var(--muted); }
 .list-key { display: grid; grid-template-columns: 1fr 48px 92px 14px; gap: 10px; padding: 8px 10px 0; color: var(--faint); font-size: 11px; text-align: right; }
@@ -265,7 +265,7 @@ dialog::backdrop { background: rgba(3,8,15,.65); }
           <div class="readout"><b id="r-rate">–</b><span>tokens per second</span><small id="c-rate">decoding, this reply</small></div>
           <div class="readout"><b id="r-pass">–</b><span>seconds per pass</span><small id="c-pass">last pass</small></div>
           <div class="readout"><b id="r-tpp">–</b><span>tokens per pass</span><small id="c-tpp">more with guessing on</small></div>
-          <div class="readout" id="temp-readout"><b id="r-temp">–</b><span>die temperature</span><small id="c-temp">Myriad X, °C</small></div>
+          <div class="readout" id="temp-readout"><b id="r-temp">–</b><span>die temperature</span><small id="c-temp">°C</small></div>
         </div>
       </section>
       <section class="part live">
@@ -275,7 +275,7 @@ dialog::backdrop { background: rgba(3,8,15,.65); }
       <section class="part live">
         <h2>Last pass <small id="stage-total" class="num"></small></h2>
         <div class="stagebar" id="stagebar"></div>
-        <div class="stages" id="stages"><p class="note" style="grid-column:1/-1">Passes on the stick show their device stages here.</p></div>
+        <div class="stages" id="stages"><p class="note" style="grid-column:1/-1">Passes on a device show where their time went here.</p></div>
       </section>
       <section class="part" id="layers" hidden>
         <h2 id="layers-title"></h2>
@@ -318,7 +318,7 @@ dialog::backdrop { background: rgba(3,8,15,.65); }
         <span>Guesses</span><div class="seg" id="sw-drafter"></div>
       </div>
       <p class="hint" id="hint"></p>
-      <div class="actions"><button class="btn" id="rescan" title="Look for the stick again after plugging it in">Rescan</button><button class="btn primary" id="load">Load</button></div>
+      <div class="actions"><button class="btn" id="rescan" title="Look for devices again after plugging one in">Rescan</button><button class="btn primary" id="load">Load</button></div>
     </div>
   </div>
 </dialog>
@@ -332,34 +332,20 @@ const css = (name) => getComputedStyle(document.documentElement).getPropertyValu
 const fmt = (x, d = 1) => (x == null || !isFinite(x)) ? "–" : x.toFixed(d);
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-// Device stages grouped by the hardware doing the work; fixed order, color follows the group.
-const GROUPS = [
-  { key: "shave", name: "matmuls on the SHAVE cores", color: "--s-shave" },
-  { key: "nce", name: "matmuls on the compute engine", color: "--s-nce" },
-  { key: "unpack", name: "unpacking quantized weights", color: "--s-unpack" },
-  { key: "elt", name: "elementwise and reshapes", color: "--s-elt" },
-  { key: "norm", name: "softmax and norms", color: "--s-norm" },
-  { key: "host", name: "USB and host", color: "--s-host" },
-];
-function groupOf(stage) {
-  if (stage.includes("NCE")) return "nce";
-  const s = stage.toLowerCase();
-  if (/gemm|fullyconnected|matmul|conv/.test(s)) return "shave";
-  if (/floor|power|convert/.test(s)) return "unpack";
-  if (/softmax|mvn|normal/.test(s)) return "norm";
-  return "elt";
-}
+// Where a pass's time went, in the buckets every backend reports (backends.STAGES) plus
+// the rest of the pass ("host"). Fixed order; the color follows the bucket on every backend.
+const GROUPS = ["matmul", "matmul_hw", "unpack", "elementwise", "norm", "host"];
+const stageColor = (key) => css(`--s-${key}`);
 function groupTimes(pass) {
-  const t = Object.fromEntries(GROUPS.map((g) => [g.key, 0]));
-  for (const [stage, seconds] of Object.entries(pass.stages || {})) t[groupOf(stage)] += seconds;
+  const t = Object.fromEntries(GROUPS.map((g) => [g, 0]));
+  for (const [stage, seconds] of Object.entries(pass.stages || {})) if (stage in t) t[stage] += seconds;
   t.host = Math.max(pass.seconds - (pass.device_seconds || 0), 0);
   return t;
 }
-const onStick = () => !!(state && state.loaded && state.loaded.device === "MYRIAD");
-function groupName(g, pass) {  // the CPU plugin has neither SHAVE cores nor a USB link
-  if (g.key === "host") return pass.device_seconds == null ? "host CPU" : onStick() ? g.name : "Python and data copies";
-  return g.key === "shave" && !onStick() ? "matmuls" : g.name;
-}
+const groupName = (g) => (state && state.loaded && state.loaded.stage_labels[g]) || g;
+const device = (id) => state.devices.find((d) => d.id === id);
+const accelerators = () => state.devices.filter((d) => d.accelerator);
+const lower = (name) => /^[A-Z][a-z]/.test(name) ? name[0].toLowerCase() + name.slice(1) : name;  // "Stick" mid-sentence, not "CPU"
 
 const STARTERS = [
   ["Repeat this list exactly, then add one more color: red, orange, yellow, green, blue, indigo.", "Copies text from the chat, so guessing ahead pays off"],
@@ -388,14 +374,15 @@ function renderHero() {
   const hero = $("hero"); hero.hidden = hasMessages();
   if (hero.hidden || !state) return;
   hero.replaceChildren();
-  const loaded = state.loaded, stick = state.devices.some((d) => d.id === "MYRIAD");
+  const loaded = state.loaded, missing = accelerators().filter((d) => d.reason);
   if (state.busy === "loading") {
     hero.append(el("div", "spinner"), el("h1", "", pendingName ? `Loading ${pendingName}` : "Loading a model"), el("p", "", lastLog || "Starting"));
   } else if (!loaded) {
     hero.append(el("h1", "", "Run a language model on a USB stick"),
                 el("p", "", `${state.models.length} small models, streamed through the Myriad\u00a0X VPU of an Intel Neural Compute Stick\u00a02.`));
     const b = el("button", "btn primary", "Choose a model"); b.onclick = openPicker; hero.append(b);
-    if (!stick) hero.append(el("p", "warn", "No stick found. Plug it in, or replug it if it stopped answering, then press Rescan in the model picker."));
+    if (missing.length && missing.length === accelerators().length)
+      missing.forEach((d) => hero.append(el("p", "warn", `${d.label}: ${d.reason}. Then press Rescan in the model picker.`)));
   } else {
     hero.append(el("h1", "", loaded.name), el("p", "", describe(loaded)));
     const list = el("div", "starters");
@@ -409,9 +396,9 @@ function renderHero() {
 }
 
 function describe(info) {
-  const where = info.kind === "streamed" ? `${info.weights} weights stream over USB a layer at a time, ${info.layers} layers per pass`
-              : info.kind === "resident" ? `FP16 weights resident on the stick, ${info.layers} layers in one graph`
-              : `float32 on the host CPU, for comparison`;
+  const where = info.mode === "streamed" ? `${info.weights} weights stream ${info.link ? `over ${info.link} ` : ""}a layer at a time, ${info.layers} layers per pass`
+              : info.mode === "resident" ? `${info.weights} weights resident on the ${lower(info.short)}, ${info.layers} layers in one graph`
+              : `${info.weights} on the host CPU, for comparison`;
   return `${where}. ${info.drafter ? `Guessing ahead with ${info.drafter}.` : "Guessing ahead is off."}`;
 }
 
@@ -578,13 +565,13 @@ const nameOf = (key) => state.models.find((m) => m.key === key).name;
 const params = (p) => p < 0.95 ? `${Math.round(p * 1000)}M` : `${p.toFixed(1)}B`;
 
 function renderTop() {
-  const s = state, loaded = s.loaded, stick = s.devices.some((d) => d.id === "MYRIAD"), busy = s.busy !== "idle";
+  const s = state, loaded = s.loaded, ready = accelerators().find((d) => !d.reason), busy = s.busy !== "idle";
   $("model-name").textContent = s.busy === "loading" ? (pendingName ? `Loading ${pendingName}` : "Loading") : loaded ? loaded.name : "Choose a model";
   $("model-mode").textContent = s.busy === "loading" ? "" : !loaded ? ""
-    : loaded.kind === "streamed" ? `${loaded.weights}, streamed${loaded.drafter ? ", guessing" : ""}` : loaded.kind === "resident" ? "FP16, resident" : "host CPU";
+    : loaded.mode === "streamed" ? `${loaded.weights}, streamed${loaded.drafter ? ", guessing" : ""}` : loaded.mode === "resident" ? `${loaded.weights}, resident` : "host CPU";
   const st = $("status");
-  st.className = "status " + (!connected ? "bad" : stick ? "ok" : "");
-  st.lastChild.textContent = !connected ? "Reconnecting" : stick ? "Myriad X connected" : "No stick";
+  st.className = "status " + (!connected ? "bad" : ready ? "ok" : "");
+  st.lastChild.textContent = !connected ? "Reconnecting" : ready ? `${ready.short} connected` : "Host CPU only";
   box.placeholder = loaded ? `Message ${loaded.name}` : "Load a model to chat";
   box.disabled = !loaded;
   $("send").disabled = busy || !loaded;
@@ -603,6 +590,8 @@ $("picker").addEventListener("click", (ev) => { if (ev.target === $("picker")) $
 
 function renderPicker() {
   if (!state) return;
+  if (!settings.device || device(settings.device).reason)  // as --device auto: an accelerator, else the host CPU
+    settings.device = (accelerators().find((d) => !d.reason) || device("cpu")).id;
   renderZoo(); renderDetail(); renderSettings(); renderTop();
 }
 function renderZoo() {
@@ -626,8 +615,10 @@ function renderZoo() {
 function renderDetail() {
   const m = selectedModel(), d = $("detail"); d.replaceChildren();
   d.append(el("h3", "", m.name));
-  d.append(el("p", "", m.streamed ? "Streamed: quantized weights cross the USB link a layer at a time, every pass."
-                                   : "Resident: FP16 weights live in the stick's 512 MB."));
+  const dev = device(settings.device), mode = dev.modes[m.key];
+  d.append(el("p", "", mode === "streamed" ? `Streamed: quantized weights cross ${dev.link ? `the ${dev.link} link` : "to the device"} a layer at a time, every pass.`
+                     : mode === "resident" ? `Resident: the whole model stays on the ${lower(dev.short)} in FP16.`
+                     : "Runs in float32 on this computer's CPU."));
   const facts = [m.downloaded ? `${m.layers} layers, ${m.heads} heads, ${(m.disk_bytes / 1e9).toFixed(1)} GB on disk`
                               : `About ${(m.params * 2).toFixed(1)} GB to download on first load`,
                  m.arena ? `LMArena ${m.arena.rating.toFixed(1)}, rank ${m.arena.rank}` : "Not on the LMArena leaderboard"];
@@ -646,12 +637,11 @@ function segment(id, options, current, onPick, enabled = () => true) {
   }
 }
 function renderSettings() {
-  const m = selectedModel(), s = state, ids = s.devices.map((d) => d.id);
-  if (!ids.includes(settings.device)) settings.device = ids[0];
-  const short = { MYRIAD: "Stick", CPU: "CPU plugin", numpy: "Host CPU" };
-  segment("sw-device", s.devices.map((d) => [d.id, short[d.id] || d.id, d.label]), settings.device, (v) => settings.device = v);
-  const streamed = m.streamed && settings.device !== "numpy";
-  segment("sw-weights", [["int4", "int4", "Half the bytes over USB"], ["int8", "int8", "Closer to full precision, twice the upload"]],
+  const m = selectedModel(), s = state, dev = device(settings.device);
+  segment("sw-device", s.devices.map((d) => [d.id, d.short, d.reason ? `${d.label}: ${d.reason}` : d.label]), settings.device,
+          (v) => settings.device = v, (v) => !device(v).reason);
+  const streamed = dev.modes[m.key] === "streamed", missing = accelerators().filter((d) => d.reason);
+  segment("sw-weights", [["int4", "int4", "Half the bytes per pass"], ["int8", "int8", "Closer to full precision, twice the upload"]],
           settings.weights, (v) => settings.weights = v, () => streamed);
   segment("sw-context", s.contexts.map((c) => [c, String(c)]), settings.context, (v) => settings.context = v);
   segment("sw-block", s.blocks.map((b) => [b, String(b), "Tokens checked per upload of the weights"]), settings.block,
@@ -661,11 +651,12 @@ function renderSettings() {
                          ["model", "Draft model", m.draft ? `${nameOf(m.draft)} guesses on the host CPU` : "No smaller sibling"]],
           settings.drafter, (v) => settings.drafter = v,
           (v) => v === "off" || (streamed && settings.block > 1 && (v !== "model" || !!m.draft)));
-  $("hint").textContent = !ids.includes("MYRIAD") ? "No stick found. Plug it in, or replug it if it stopped answering, then press Rescan."
-    : settings.device === "numpy" ? "Runs the float32 reference on the Mac, for comparison."
-    : !m.streamed ? "One token per pass: the whole model is compiled onto the stick."
+  const where = dev.accelerator ? `the ${lower(dev.short)}` : "the device";
+  $("hint").textContent = !dev.accelerator && missing.length ? `${missing[0].label}: ${missing[0].reason}, then press Rescan.`
+    : dev.modes[m.key] === "host" ? "Runs the float32 reference on this computer, for comparison."
+    : !streamed ? `One token per pass: the whole model is compiled onto ${where}.`
     : settings.drafter === "off" ? "Every pass uploads all the weights once. A block lets one upload serve several prompt tokens."
-    : "Guessed tokens ride along in the block, so the stick checks them in the time one token takes.";
+    : `Guessed tokens ride along in the block, so ${where} checks them in the time one token takes.`;
 }
 $("load").onclick = () => {
   pendingName = nameOf(selected); lastLog = "";
@@ -682,7 +673,7 @@ function onLoaded(info) {
   clearThread();  // a new model starts a new conversation on the server
   passes = []; temps = []; showLive(false);
   $("spec-name").textContent = info && info.drafter ? info.drafter : "off";
-  $("temp-readout").hidden = !(info && info.device === "MYRIAD");  // only the stick has a sensor to read
+  $("temp-readout").hidden = !(info && info.sensor);  // only backends with a sensor report a temperature
   buildLayers(info);
 }
 
@@ -690,9 +681,9 @@ function onLoaded(info) {
 function buildLayers(info) {
   layerTimes = [];
   const part = $("layers"), body = $("layers-body"); body.replaceChildren();
-  part.hidden = !info || info.kind === "reference";
+  part.hidden = !info || !(info.mode === "streamed" || info.layer_map);
   if (part.hidden) return;
-  if (info.kind === "streamed") {
+  if (info.mode === "streamed") {
     $("layers-title").replaceChildren("Layers", el("small", "", `${info.layers}, streamed in turn; height is time`));
     const strip = el("div", "strip"); strip.id = "strip";
     for (let i = 0; i < info.layers; i++) { const l = el("div", "l"); l.append(el("i")); l.dataset.tip = `layer ${i}`; strip.append(l); }
@@ -700,20 +691,20 @@ function buildLayers(info) {
     body.append(strip, axis);
   } else {
     $("layers-title").replaceChildren("Where each matmul runs", el("small", "", `${info.layers} layers`));
-    const grid = el("div", "routes"), map = info.matmuls;
+    const grid = el("div", "routes"), map = info.layer_map;
     map.columns.forEach((name, j) => {
       const cells = el("div", "cells");
       map.rows.forEach((row, i) => {
-        const c = el("i"); c.style.background = css(row[j] === "NCE" ? "--s-nce" : "--s-shave");
-        c.dataset.tip = `layer ${i} ${name}: ${row[j] === "NCE" ? "neural compute engine" : "SHAVE cores, for precision"}`;
+        const c = el("i"); c.style.background = stageColor(row[j]);
+        c.dataset.tip = `layer ${i} ${name}: ${map.legend[row[j]]}`;
         cells.append(c);
       });
       grid.append(el("span", "", name.replace("_", "/")), cells);
     });
     const key = el("div", "axis");
-    const a = el("span"); a.append(el("i", "swatch"), "compute engine"); a.firstChild.style.background = css("--s-nce");
-    const b = el("span"); b.append(el("i", "swatch"), "SHAVE cores"); b.firstChild.style.background = css("--s-shave");
-    key.append(a, b);
+    for (const [stage, label] of Object.entries(map.legend)) {
+      const k = el("span"); k.append(el("i", "swatch"), label); k.firstChild.style.background = stageColor(stage); key.append(k);
+    }
     body.append(grid, key);
   }
 }
@@ -763,10 +754,10 @@ function renderStages(p) {
   $("stage-total").textContent = `${fmt(total, 3)} s`;
   const bar = $("stagebar"), list = $("stages"); bar.replaceChildren(); list.replaceChildren();
   for (const g of GROUPS) {
-    if (!t[g.key]) continue;
-    const seg = el("i"); seg.style.background = css(g.color); seg.style.flex = String(t[g.key]); seg.title = groupName(g, p); bar.append(seg);
-    const sw = el("span", "sw"); sw.style.background = css(g.color);
-    list.append(sw, el("span", "", groupName(g, p)), el("span", "v", `${(t[g.key] * 1000).toFixed(0)} ms`), el("span", "v", `${(100 * t[g.key] / total).toFixed(0)}%`));
+    if (!t[g]) continue;
+    const seg = el("i"); seg.style.background = stageColor(g); seg.style.flex = String(t[g]); seg.title = groupName(g); bar.append(seg);
+    const sw = el("span", "sw"); sw.style.background = stageColor(g);
+    list.append(sw, el("span", "", groupName(g)), el("span", "v", `${(t[g] * 1000).toFixed(0)} ms`), el("span", "v", `${(100 * t[g] / total).toFixed(0)}%`));
   }
   if (p.device_seconds == null) { const n = el("p", "note", "No device stages: this engine runs on the host."); n.style.gridColumn = "1 / -1"; list.append(n); }
 }
@@ -786,15 +777,15 @@ function drawScope() {
     const x = w - (passes.length - i) * slot + 1, t = groupTimes(p);
     let y = h;
     for (const grp of GROUPS) {
-      if (!t[grp.key]) continue;
-      const hh = (h - top) * t[grp.key] / max;
-      g.fillStyle = css(grp.color); g.fillRect(x, y - hh, bw, Math.max(hh - 1, 0.5));  // 1 px gap between stacked parts
+      if (!t[grp]) continue;
+      const hh = (h - top) * t[grp] / max;
+      g.fillStyle = stageColor(grp); g.fillRect(x, y - hh, bw, Math.max(hh - 1, 0.5));  // 1 px gap between stacked parts
       y -= hh;
     }
     scopeBars.push({ x0: x - 1, x1: x + slot - 1, p });
   });
   const last = passes[passes.length - 1];
-  $("scope-note").textContent = last && last.device_seconds != null ? `${onStick() ? "stick" : "plugin"} busy ${(100 * last.device_seconds / last.seconds).toFixed(0)}% of the last` : "newest on the right";
+  $("scope-note").textContent = last && last.device_seconds != null ? `${state.loaded.short} busy ${(100 * last.device_seconds / last.seconds).toFixed(0)}% of the last` : "newest on the right";
 }
 function showTip(ev, text) { const t = $("tip"); t.textContent = text; t.style.display = "block"; t.style.left = `${Math.min(ev.clientX + 14, innerWidth - 300)}px`; t.style.top = `${ev.clientY + 14}px`; }
 function hideTip() { $("tip").style.display = "none"; }
@@ -803,7 +794,7 @@ $("scope").addEventListener("mousemove", (ev) => {
   if (!hit) return hideTip();
   const p = hit.p, t = groupTimes(p);
   const lines = [`${p.phase === "prefill" ? "prompt" : "decode"} pass: ${fmt(p.seconds, 3)} s, ${p.tokens} in, ${p.emitted || (p.phase === "prefill" ? 0 : 1)} out`];
-  GROUPS.forEach((grp) => { if (t[grp.key]) lines.push(`${groupName(grp, p).padEnd(30)}${(t[grp.key] * 1000).toFixed(0).padStart(6)} ms`); });
+  GROUPS.forEach((grp) => { if (t[grp]) lines.push(`${groupName(grp).padEnd(30)}${(t[grp] * 1000).toFixed(0).padStart(6)} ms`); });
   showTip(ev, lines.join("\n"));
 });
 $("scope").addEventListener("mouseleave", hideTip);
@@ -814,15 +805,17 @@ function onHost(h) {
   if (h.temperature != null) {
     temps.push(h.temperature); if (temps.length > 300) temps.shift();
     $("r-temp").textContent = h.temperature.toFixed(1);
-    $("c-temp").textContent = temps.length > 1 ? `Myriad X, ${Math.min(...temps).toFixed(1)} to ${Math.max(...temps).toFixed(1)} °C` : "Myriad X, °C";
+    const sensor = state.loaded.sensor;
+    $("c-temp").textContent = temps.length > 1 ? `${sensor}, ${Math.min(...temps).toFixed(1)} to ${Math.max(...temps).toFixed(1)} °C` : `${sensor}, °C`;
   }
   const kv = $("host-kv"), loaded = state && state.loaded; kv.replaceChildren();
   const mb = (b) => `${(b / 1e6).toFixed(b >= 1e8 ? 0 : 1)} MB`;
   const rows = [];
-  if (loaded && loaded.usb_bytes) rows.push(["over USB each pass", mb(loaded.usb_bytes)]);
-  if (loaded && loaded.weight_bytes) rows.push([loaded.kind === "streamed" ? "of it, weights" : "weights on the stick", mb(loaded.weight_bytes)]);
+  const link = loaded && loaded.link && loaded.link_bytes ? loaded.link : null;
+  if (link) rows.push([`over ${link} each pass`, mb(loaded.link_bytes)]);
+  if (loaded && loaded.weight_bytes) rows.push([link && loaded.mode === "streamed" ? "of it, weights" : loaded.mode === "streamed" ? "weights per pass" : `weights on the ${lower(loaded.short)}`, mb(loaded.weight_bytes)]);
   const last = passes[passes.length - 1];
-  if (loaded && loaded.usb_bytes && last && last.device_seconds != null) rows.push(["USB and host time, last pass", `${fmt(last.seconds - last.device_seconds, 2)} s`]);
+  if (link && last && last.device_seconds != null) rows.push([`${link} and host time, last pass`, `${fmt(last.seconds - last.device_seconds, 2)} s`]);
   rows.push(["host CPU, this process", `${fmt(h.cpu_percent, 0)}%`], ["peak host memory", `${(h.peak_rss / 1e9).toFixed(2)} GB`]);
   rows.forEach(([k, v]) => kv.append(el("span", "", k), el("span", "", v)));
 }
@@ -841,7 +834,7 @@ $("toggle").onclick = () => { inspectorWanted = $("inspector").hidden; showInspe
 wide.addEventListener("change", (ev) => { inspectorWanted = ev.matches; showInspector(); });  // narrow: it would cover the chat
 $("new-chat").onclick = () => post("/api/reset");
 $("stop").onclick = () => post("/api/stop");
-$("quit").onclick = () => { post("/api/quit"); showError("Quitting: finishing the pass in flight, then releasing the stick. You can close this window.", "notice"); };
+$("quit").onclick = () => { post("/api/quit"); showError("Quitting: finishing the pass in flight, then releasing the device. You can close this window.", "notice"); };
 $("temp").oninput = () => $("temp-out").textContent = $("temp").value;
 $("max").oninput = () => $("max-out").textContent = $("max").value;
 addEventListener("resize", drawScope);
@@ -860,7 +853,7 @@ function connect() {
         if (e.loaded && !settings.device) {  // first state: start from what is loaded
           const l = e.loaded;
           Object.assign(settings, { device: l.device, context: l.context, drafter: l.guesses || "off" },
-                        l.weights ? { weights: l.weights, block: l.block } : {});
+                        l.mode === "streamed" ? { weights: l.weights, block: l.block } : {});
         }
         onLoaded(e.loaded);
         if (e.loaded && !hasMessages() && e.transcript.length) restore(e.transcript);

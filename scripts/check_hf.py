@@ -11,7 +11,7 @@ import argparse
 import numpy as np
 
 from stickllm.chat import encode, load_chat
-from stickllm.cpu import CpuLlama
+from stickllm.reference import ReferenceEngine
 from stickllm.models import MODELS, download
 from stickllm.weights import load_model
 
@@ -31,7 +31,7 @@ def check(key):
         want = hf(torch.tensor([tokens])).logits[0].numpy()
     del hf
     config, weights = load_model(model_dir)
-    cpu = CpuLlama(config, weights, max_len=len(tokens))
+    cpu = ReferenceEngine(config, weights, max_len=len(tokens))
     got = np.stack([cpu.step(t, p) for p, t in enumerate(tokens)])
     relative = np.abs(got - want).max() / np.abs(want).max()
     agree = (got.argmax(-1) == want.argmax(-1)).mean()

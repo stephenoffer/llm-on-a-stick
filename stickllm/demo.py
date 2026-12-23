@@ -31,14 +31,12 @@ from http import cookies
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-import numpy as np
 from huggingface_hub.errors import LocalEntryNotFoundError
 
+from . import backends
 from .chat import Conversation, load_chat
-from .graph import ov
-from .models import ARENA_SNAPSHOT, DEVICE_LABELS, DRAFTERS, MODELS, download, load_drafter, load_engine
+from .models import ARENA_SNAPSHOT, DRAFTERS, MODELS, download, load_drafter, load_engine
 from .quant import parse_format
-from .stream import MATMULS
 from .weights import Checkpoint, ModelConfig
 
 PAGE = Path(__file__).with_name("demo.html")
@@ -123,7 +121,7 @@ def model_cards():
     """What the page shows for each model; its shape and size once it is downloaded."""
     cards = []
     for key, model in MODELS.items():
-        card = {"key": key, **{k: model[k] for k in ("name", "family", "params", "streamed", "arena", "draft")}}
+        card = {"key": key, **{k: model[k] for k in ("name", "family", "params", "arena", "draft")}}
         try:
             model_dir = Path(download(key, local_only=True))
         except LocalEntryNotFoundError:
@@ -141,27 +139,6 @@ def model_cards():
     return cards
 
 
-def matmul_map(engine, streamed):
-    """Per layer and matmul: on resident models, which engine runs it ("NCE" or
-    "SHAVE"); on streamed ones, the k of its 2**k output shift (calibrate.output_shift)."""
-    if streamed:
-        return {"kind": "shift", "columns": list(MATMULS),
-                "rows": [[int(round(-np.log2(float(layer[f"{m}_unscale"][0])))) for m in MATMULS]
-                         for layer in engine.layers]}
-    off = set(engine.shave_matmuls)
-    return {"kind": "route", "columns": list(MATMULS),
-            "rows": [["SHAVE" if f"l{i}_{m}" in off else "NCE" for m in MATMULS] for i in range(engine.config.layers)],
-            "lm_head": "SHAVE" if "lm_head" in off else "NCE"}
-
-
-def resident_weight_bytes(config):
-    """FP16 bytes of every matmul compiled into the resident blob (the embedding stays on the host)."""
-    c = config
-    per_layer = ((c.heads + 2 * c.kv_heads) * c.head_dim * c.hidden + c.hidden * c.heads * c.head_dim
-                 + 3 * c.ffn * c.hidden)
-    return 2 * (c.layers * per_layer + c.vocab * c.hidden)
-
-
 class Worker(threading.Thread):
     """Owns the engine and runs the page's commands one at a time."""
 
@@ -173,7 +150,7 @@ class Worker(threading.Thread):
         self.commands = queue.Queue()
         self.stop_generating = threading.Event()
         self.engine = self.conversation = self.loaded = self.tokenizer = None
-        self.devices = ["numpy"]
+        self.devices = []
         self.cards = model_cards()
         self.busy = "idle"
         self._cpu_mark = (time.monotonic(), time.process_time())
@@ -208,15 +185,21 @@ class Worker(threading.Thread):
         transcript = [{"role": role, "text": text} for role, text in self.conversation.turns] if self.conversation else []
         self.hub.publish("state", models=self.cards, loaded=self.loaded, busy=self.busy, transcript=transcript,
                          context_used=len(self.conversation.cached) if self.conversation else 0,
-                         devices=[{"id": d, "label": DEVICE_LABELS[d]} for d in self.devices],
+                         devices=self.devices,
                          arena_snapshot=ARENA_SNAPSHOT, contexts=CONTEXTS, blocks=BLOCKS, drafters=DRAFTERS)
 
     def rescan(self):
-        """Look for the stick again (after plugging it in), unless a model is using it."""
-        if not (self.loaded and self.loaded["device"] == "MYRIAD"):
-            available = ov.Core().available_devices
-            self.devices = [d for d in ("MYRIAD", "CPU") if d in available] + ["numpy"]
+        """Check which backends can run (after plugging a device in). The one in use
+        isn't probed: listing devices while the stick runs a model can disturb it."""
+        in_use = self.loaded and self.loaded["device"]
+        self.devices = [{"id": b.name, "label": b.label, "short": b.short, "accelerator": b.accelerator,
+                         "link": b.link, "reason": None if b.name == in_use else b.unavailable(),
+                         "modes": {key: b.mode(m["params"]) for key, m in MODELS.items()}}
+                        for b in backends.backends().values()]
         self.publish_state()
+
+    def available(self):
+        return [d["id"] for d in self.devices if not d["reason"]]
 
     def release(self):
         self.engine = self.conversation = self.loaded = None
@@ -230,33 +213,24 @@ class Worker(threading.Thread):
         def log(text):
             self.hub.publish("log", text=text)
 
-        log(f"loading {MODELS[model]['name']} on the {DEVICE_LABELS[device]}")
+        backend = backends.backends()[device]
+        log(f"loading {MODELS[model]['name']} on the {backend.label}")
         model_dir = download(model)
-        engine = load_engine(model, device, model_dir, context=context, weights=weights, block=block,
-                             profile=device != "numpy", log=log)
-        streamed = MODELS[model]["streamed"] and device != "numpy"
-        if streamed:
-            engine.on_layer = lambda index, seconds: self.hub.publish("layer", index=index, seconds=seconds)
-        guesser = load_drafter(model, drafter, context) if streamed else None
+        _, engine = load_engine(model, backend, model_dir, context=context, weights=weights, block=block,
+                                profile=True, log=log)
+        engine.on_layer = lambda index, seconds: self.hub.publish("layer", index=index, seconds=seconds)
+        guesser = load_drafter(model, drafter, context) if engine.block > 1 else None
         if guesser is not None and drafter == "model":
             log(f"draft model {guesser.name} loaded on the host CPU")
         c = engine.config
         info = {"model": model, "name": MODELS[model]["name"], "family": MODELS[model]["family"], "device": device,
-                "context": context, "device_label": DEVICE_LABELS[device], "layers": c.layers,
-                "kind": "reference" if device == "numpy" else "streamed" if streamed else "resident",
+                "device_label": backend.label, "short": backend.short, "link": backend.link, "sensor": backend.sensor,
+                "stage_labels": backend.stage_labels, "context": context, "layers": c.layers,
                 "features": features(c, MODELS[model].get("qat", False)), "drafter": guesser.name if guesser else None,
                 "guesses": drafter if guesser else "off",
                 "shape": {"hidden": c.hidden, "heads": c.heads, "kv_heads": c.kv_heads, "head_dim": c.head_dim,
-                          "ffn": c.ffn, "vocab": c.vocab}}
-        if device != "numpy":
-            info.update(device_name=engine.core.get_property(device, "FULL_DEVICE_NAME"),
-                        load_seconds=engine.load_seconds, usb_bytes=engine.usb_bytes_per_step)
-        if streamed:
-            info.update(weights=weights, block=block, weight_bytes=engine.weight_bytes_per_pass,
-                        matmuls=matmul_map(engine, True))
-        elif device != "numpy":
-            info.update(weight_bytes=resident_weight_bytes(engine.config), shave_matmuls=engine.shave_matmuls,
-                        total_matmuls=engine.total_matmuls, matmuls=matmul_map(engine, False))
+                          "ffn": c.ffn, "vocab": c.vocab},
+                **engine.describe()}
         tokenizer, template = load_chat(model_dir)
         self.tokenizer = tokenizer
         self.engine, self.loaded = engine, info
@@ -301,26 +275,27 @@ class Worker(threading.Thread):
     def publish_pass(self, phase, seconds, **extra):
         last = getattr(self.engine, "last_pass", None) or {}
         self.hub.publish("pass", phase=phase, seconds=seconds, tokens=last.get("tokens", 1),
-                         usb_bytes=last.get("usb_bytes"), device_seconds=last.get("device_seconds"),
+                         link_bytes=last.get("link_bytes"), device_seconds=last.get("device_seconds"),
                          stages=last.get("stages", {}), layer_seconds=last.get("layer_seconds"),
                          context_used=len(self.conversation.cached), context=self.engine.max_len,
                          **extra, **self.host())
 
     def host(self):
-        """Process CPU use since the last call, peak memory, and the VPU temperature."""
+        """Process CPU use since the last call, peak memory, and the device's temperature."""
         now, cpu = time.monotonic(), time.process_time()
         then, cpu_then = self._cpu_mark
         self._cpu_mark = (now, cpu)
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
         temperature = None
-        if self.loaded and self.loaded["device"] == "MYRIAD" and now - self._temperature_at > 0.5:
+        if self.loaded and self.loaded["sensor"] and now - self._temperature_at > 0.5:
             temperature, self._temperature_at = self.engine.temperature(), now
         return {"cpu_percent": 100 * (cpu - cpu_then) / max(now - then, 1e-6) / os.cpu_count(),
                 "peak_rss": peak, "temperature": temperature}
 
 
 def parse_load(body, devices):
-    """Checked arguments for Worker.load; ValueError explains what is wrong."""
+    """Checked arguments for Worker.load; ValueError explains what is wrong.
+    `devices` are the names of the backends that can run."""
     if body.get("model") not in MODELS:
         raise ValueError("unknown model")
     if body.get("device") not in devices:
@@ -425,7 +400,7 @@ def make_handler(hub, worker, session, launch_code, done, port):
                 body = json.loads(self.rfile.read(length) or b"{}")
                 path = urlparse(self.path).path
                 if path == "/api/load":
-                    worker.submit("load", parse_load(body, worker.devices))
+                    worker.submit("load", parse_load(body, worker.available()))
                 elif path == "/api/ask":
                     worker.submit("ask", parse_ask(body))
                 elif path == "/api/stop":
@@ -491,7 +466,7 @@ def main():
             pass
     except KeyboardInterrupt:
         pass
-    print("finishing the pass in flight, then letting go of the stick...")
+    print("finishing the pass in flight, then letting go of the device...")
     shutdown()
 
 

@@ -1,35 +1,63 @@
 [project]
 name = "stickllm"
-version = "0.1.0"
-description = "Small LLMs (Llama, Qwen, Gemma, Phi, Granite, SmolLM) chatting live on an Intel Neural Compute Stick 2 (Myriad X), via a patched OpenVINO 2022.3 built for Apple Silicon"
+version = "0.2.0"
+description = "Run popular small LLMs (Llama 3.2, Qwen3, Gemma 3, Phi-4, Granite 4) on an Intel Neural Compute Stick 2, with pluggable hardware backends"
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.8,<3.11"  # the last OpenVINO with a MYRIAD plugin (2022.3) supports up to 3.10
+requires-python = ">=3.10"
+keywords = ["llm", "intel", "neural-compute-stick", "myriad-x", "openvino", "edge-ai", "quantization",
+            "speculative-decoding", "vpu", "npu"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
-    "numpy>=1.16.6,<1.25",  # OpenVINO 2022.3's own pin
-    "tokenizers",
+    "numpy>=1.21",
+    "tokenizers>=0.15,<1",  # 1.0 replaced Tokenizer's encode/decode/token_to_id API
     "jinja2>=3.1",  # renders each model's own chat template, sandboxed as transformers does
     "huggingface_hub",
     "rich",
 ]
 
 [project.optional-dependencies]
-build = ["cython<3", "setuptools", "wheel"]
-dev = ["pytest", "torch", "transformers<5"]
+# The stick's runtime: OpenVINO 2022.3, built from source by scripts/setup.sh,
+# which pins numpy below 1.25 and supports Python 3.10 at the newest.
+myriad = ["numpy>=1.21,<1.25", "cython<3", "setuptools", "wheel"]
+# OpenVINO's CPU plugin runs the stick's graphs on any machine (the openvino-cpu backend).
+openvino = ["openvino>=2024.0"]
+dev = ["pytest", "torch", "transformers<5", "ruff"]
 
 [project.scripts]
 stickllm = "stickllm.__main__:main"
 stickllm-demo = "stickllm.demo:main"
 
+# Backends in other packages register here, e.g. mychip = "mypackage.backend:MyChip".
+# [project.entry-points."stickllm.backends"]
+
+[project.urls]
+Homepage = "https://github.com/stephenoffer/llm-on-a-stick"
+Documentation = "https://github.com/stephenoffer/llm-on-a-stick#readme"
+
 [build-system]
 requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["stickllm"]
+[tool.setuptools.packages.find]
+include = ["stickllm*"]
 
 [tool.setuptools.package-data]
 stickllm = ["demo.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["third_party"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B"]  # explicit, so a new ruff's defaults don't change the result
+ignore = ["B905"]  # zip() without strict=: the lengths are equal by construction where it is used

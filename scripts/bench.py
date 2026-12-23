@@ -15,6 +15,7 @@ import time
 
 import numpy as np
 
+from stickllm import backends
 from stickllm.models import MODELS, download
 
 STEPS = 64
@@ -30,31 +31,31 @@ def time_steps(engine, steps):
 
 
 def resident(model_dir, contexts):
-    from stickllm.stick import StickLlama
+    from stickllm.backends.openvino.resident import ResidentEngine
 
     print(f"{'context':>8} {'ms/token':>9} {'tok/s':>7} {'USB MB/token':>13} {'load s':>7} {'VPU °C':>7}")
     for context in contexts:
-        stick = StickLlama(model_dir, max_len=context, log=lambda message: None)
+        stick = ResidentEngine(model_dir, max_len=context, log=lambda message: None)
         ms = 1000 * time_steps(stick, min(STEPS, context))
-        print(f"{context:>8} {ms:>9.1f} {1000 / ms:>7.1f} {stick.usb_bytes_per_step / 1e6:>13.1f} "
+        print(f"{context:>8} {ms:>9.1f} {1000 / ms:>7.1f} {stick.link_bytes_per_pass / 1e6:>13.1f} "
               f"{stick.load_seconds:>7.1f} {stick.temperature():>7.1f}")
         del stick  # frees the device for the next graph; two copies of the weights don't fit
         gc.collect()
 
 
 def streamed(model_dir, context, formats, blocks, qat=False):
-    from stickllm.stream import StreamedLlama
+    from stickllm.backends.openvino.streamed import StreamedEngine
 
     print(f"{'weights':>8} {'block':>6} {'s/token':>8} {'prompt tok/s':>13} {'USB MB/pass':>12} {'MB/s':>6} {'VPU °C':>7}")
     for weight_format in formats:
         for block in blocks:
-            engine = StreamedLlama(model_dir, max_len=context, weight_format=weight_format, block=block,
+            engine = StreamedEngine(model_dir, max_len=context, weight_format=weight_format, block=block,
                                    log=lambda message: None, qat=qat)
             decode = time_steps(engine, 4)
             start = time.perf_counter()
             engine.run(list(range(100, 100 + block)), 0)
             prompt = block / (time.perf_counter() - start)
-            mb = engine.usb_bytes_per_step / 1e6
+            mb = engine.link_bytes_per_pass / 1e6
             print(f"{weight_format:>8} {block:>6} {decode:>8.2f} {prompt:>13.2f} {mb:>12.0f} {mb / decode:>6.0f} "
                   f"{engine.temperature():>7.1f}")
             del engine
@@ -70,7 +71,7 @@ def main():
     parser.add_argument("--blocks", default="1,8", help="streamed models")
     args = parser.parse_args()
     model_dir = download(args.model)
-    if MODELS[args.model]["streamed"]:
+    if backends.backends()["myriad"].mode(MODELS[args.model]["params"]) == "streamed":
         streamed(model_dir, args.context, args.weights.split(","), [int(b) for b in args.blocks.split(",")],
                  MODELS[args.model].get("qat", False))
     else:

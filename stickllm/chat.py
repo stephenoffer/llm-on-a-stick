@@ -1,9 +1,9 @@
 """Chat formatting, sampling and a multi-turn conversation over a decode engine.
 
-An engine is anything with `max_len` and `step(token, position) -> logits`:
-StickLlama on the Neural Compute Stick 2, or CpuLlama. An engine with a `block`
-above 1 (StreamedLlama) also has `run(tokens, start, all_logits=False)` for up
-to `block` tokens at once: prompts are fed in chunks of that size, and with a
+The engine comes from a backend (backends.Engine): anything with `max_len` and
+`step(token, position) -> logits`, so the chat runs the same on every device. An
+engine with a `block` above 1 also has `run(tokens, start, all_logits=False)` for
+up to `block` tokens at once: prompts are fed in chunks of that size, and with a
 drafter (speculate.py) each decode pass checks several guessed tokens at once.
 """
 
