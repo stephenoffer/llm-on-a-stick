@@ -1,4 +1,4 @@
-"""Weight quantization, for models whose FP16 weights do not fit on the stick.
+"""Weight quantization, for models whose FP16 weights don't fit on a device.
 
 Symmetric and per group of `group` consecutive input channels: w ~ q * scale,
 with q an integer in [-2^(bits-1), 2^(bits-1) - 1]. At 4 bits a few clipping
@@ -7,8 +7,8 @@ levels are tried per group and the one with the least squared error is kept; at
 hurts outlier weights, so the full range is used. Either way the scale is then
 refit by least squares for the integers chosen.
 
-Packed int4 is stored transposed, [in / 2, out], so the device multiplies
-x @ codes with no transpose. Byte [j, o] holds input channel j of output o in
+Packed int4, the layout the OpenVINO backends stream, is stored transposed,
+[in / 2, out], so the device multiplies x @ codes with no transpose. Byte [j, o] holds input channel j of output o in
 its low nibble and channel j + in/2 in its high one, each biased by 8. The
 device unpacks in FP16 with no rounding error: high = floor(v / 16 - 8) and
 low = v - 136 - 16 * high give the signed codes directly.

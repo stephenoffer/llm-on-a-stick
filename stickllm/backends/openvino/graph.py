@@ -68,10 +68,11 @@ def device_options(device, profile=False, **myriad):
 
 
 def stage_of(node_type, exec_type):
-    """The backends.STAGES bucket of a profiled stage. The Myriad marks the stages
-    its neural compute engine runs "HwOp"; the rest run on the SHAVE vector cores."""
+    """The stage (a key of the backends' stage_labels) of a profiled node. The Myriad
+    marks the nodes its neural compute engine runs "HwOp"; the rest run on the SHAVE
+    vector cores."""
     if "HwOp" in exec_type:
-        return "matmul_hw"
+        return "nce"
     kind = node_type.lower()
     if re.search("gemm|fullyconnected|matmul|conv", kind):
         return "matmul"
@@ -83,7 +84,7 @@ def stage_of(node_type, exec_type):
 
 
 def stage_seconds(request, into, infer_seconds):
-    """Add the last infer's device time per backends.STAGES bucket to `into`; return the total.
+    """Add the last infer's device time per stage (stage_of) to `into`; return the total.
 
     The Myriad runs its stages one after another, so their times add up to the
     time it was busy. The "<Receive-Tensor>" timers are left out: on a streamed

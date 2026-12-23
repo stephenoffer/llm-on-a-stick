@@ -1,9 +1,7 @@
-"""Every backend that can run here computes what the float32 reference computes.
-
-This is the test a new backend has to pass, with no changes to it: the backend
-is loaded through Backend.load, as the terminal chat and the demo load it, on
-tests/families.py's tiny checkpoint of every supported family. To run it for
-one backend only:
+"""Every backend that can run here passes check.check_backend: it computes what
+the float32 reference computes and keeps the contract, on a tiny checkpoint of
+every supported family. `stickllm --check --device NAME` runs the same check, so
+a backend in another package passes exactly this. For one backend only:
 
     pytest tests/test_backends.py -k mychip
 """
@@ -13,19 +11,13 @@ import importlib.metadata
 import numpy as np
 import pytest
 
-from stickllm import backends
+from stickllm import backends, check
+from stickllm.__main__ import main
+from stickllm.backends.cpu import Cpu
 from stickllm.reference import ReferenceEngine
 from stickllm.weights import load_model
 
-from families import FAMILIES
-
 READY = [name for name, backend in backends.backends().items() if not backend.unavailable()]
-TOKENS = [1, 504, 3967, 12, 9100, 216, 46, 30, 2807, 655, 32, 44, 71]
-REWIND, OTHER = 6, [77, 1203, 9, 4410]  # run positions 6-9 again with other tokens, as a rejected guess does
-CONTEXT, BLOCK = 64, 4
-# FP16 arithmetic costs about 1e-3 relative error per op, which leaves the logits'
-# direction intact; a real mistake (a wrong mask, rotation or cache slot) costs far more.
-COSINE_FLOOR = 0.999
 
 
 @pytest.fixture(autouse=True)
@@ -33,55 +25,67 @@ def private_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(backends, "CACHE_DIR", tmp_path)
 
 
-def feed(engine, tokens, start):
-    """Logits after each of `tokens`, run in the largest blocks the engine takes."""
-    out = []
-    for i in range(0, len(tokens), engine.block):
-        chunk = tokens[i:i + engine.block]
-        if engine.block > 1:
-            out.extend(engine.run(chunk, start + i, all_logits=True))
-        else:
-            out.append(engine.step(chunk[0], start + i))
-    return out
-
-
-def reference_for(engine, model_dir):
-    """The float32 reference, multiplying by the weights the engine really uses."""
-    if hasattr(engine, "effective_linears"):
-        _, weights = load_model(model_dir)
-        return ReferenceEngine(engine.config, weights, CONTEXT, engine.effective_linears())  # its residual scale too
-    return ReferenceEngine(*load_model(model_dir), max_len=CONTEXT)
-
-
 @pytest.mark.parametrize("name", READY)
-@pytest.mark.parametrize("family", FAMILIES)
-def test_logits_track_the_reference(checkpoints, family, name):
-    backend = backends.backends()[name]
-    engine = backend.load(checkpoints[family], context=CONTEXT, weights="int8", block=BLOCK, profile=True,
-                          log=lambda _: None)
-    assert engine.max_len == CONTEXT and engine.block >= 1
-    reference = reference_for(engine, checkpoints[family])
+@pytest.mark.parametrize("family", check.FAMILIES)
+def test_backend_computes_what_the_reference_does(checkpoints, family, name):
+    worst, problems = check.check_backend(backends.backends()[name], checkpoints[family])
+    assert not problems, f"{family} on {name}: {problems}"
+    assert worst > check.COSINE_FLOOR
 
-    got = feed(engine, TOKENS, 0)
-    want = [reference.step(token, position) for position, token in enumerate(TOKENS)]
-    # Overwriting cache slots: chat.Conversation does it to reuse a prefix and to drop rejected guesses.
-    got += feed(engine, OTHER, REWIND)
-    want += [reference.step(token, REWIND + i) for i, token in enumerate(OTHER)]
 
-    for logits in got:
-        assert logits.dtype == np.float32 and logits.shape == (engine.config.vocab,)
-    cosines = [float(g @ w / np.linalg.norm(g) / np.linalg.norm(w)) for g, w in zip(got, want)]
-    assert min(cosines) > COSINE_FLOOR, f"{family} on {name}: worst cosine {min(cosines):.5f} at {np.argmin(cosines)}"
+class Faulty(ReferenceEngine):
+    """The reference with one fault, to show that check_backend catches it."""
 
-    info = engine.describe()
-    assert info["mode"] in backends.MODES and info["mode"] == backend.mode(0.001)  # tiny: what the picker promises
-    assert isinstance(info["weights"], str)
-    assert set(engine.last_pass.get("stages", {})) <= set(backends.STAGES)
-    assert set(backend.stage_labels) <= set(backends.STAGES) | {"host"}
-    if backend.sensor:
-        assert isinstance(engine.temperature(), float)
-    else:
-        assert engine.temperature() is None
+    def __init__(self, fault, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fault, self.ran = fault, {}
+
+    def step(self, token, position):
+        if self.fault == "stale cache" and position in self.ran:  # ignores the new token at a position it has run
+            token = self.ran[position]
+        self.ran[position] = token
+        logits = super().step(token, position)
+        if self.fault == "float64":
+            return logits.astype(np.float64)
+        if self.fault == "unnamed stage":
+            self.last_pass = {"seconds": 0.002, "device_seconds": 0.001, "stages": {"dma": 0.001}}
+        return logits
+
+    def temperature(self):
+        return 41.0 if self.fault == "temperature without a sensor" else None
+
+
+@pytest.mark.parametrize("fault, complaint", [
+    ("stale cache", "drift from the reference"),
+    ("float64", "logits are float64"),
+    ("unnamed stage", "'dma'"),
+    ("temperature without a sensor", "set sensor"),
+])
+def test_check_catches_a_faulty_engine(checkpoints, fault, complaint):
+    class FaultyCpu(Cpu):
+        def load(self, model_dir, context=256, **options):
+            return Faulty(fault, *load_model(model_dir), max_len=context)
+
+    worst, problems = check.check_backend(FaultyCpu(), checkpoints["llama"])
+    assert len(problems) == 1 and complaint in problems[0], problems
+
+
+def test_check_command(capsys):
+    with pytest.raises(SystemExit) as exit_code:
+        main_with("--check", "--device", "cpu", "--family", "llama", "--family", "gemma3")
+    assert exit_code.value.code == 0
+    out = capsys.readouterr().out
+    assert "2 of 2 architectures pass" in out and "llama" in out and "gemma3" in out
+
+
+def main_with(*argv):
+    import sys
+
+    saved, sys.argv = sys.argv, ["stickllm", *argv]
+    try:
+        main()
+    finally:
+        sys.argv = saved
 
 
 def test_auto_prefers_an_accelerator():
@@ -99,15 +103,32 @@ def test_unknown_or_unavailable_devices_are_refused(monkeypatch):
         backends.get("cpu")
 
 
-def test_plugins_load_from_entry_points(monkeypatch):
+@pytest.fixture
+def plugins(monkeypatch):
+    """A working plugin ("toy", the cpu backend again) and one that fails to import."""
     points = [importlib.metadata.EntryPoint("toy", "stickllm.backends.cpu:Cpu", backends.ENTRY_POINTS),
               importlib.metadata.EntryPoint("broken", "no_such_package.backend:Chip", backends.ENTRY_POINTS)]
     monkeypatch.setattr(backends, "entry_points", lambda group: [p for p in points if p.group == group])
     backends.backends.cache_clear()
-    try:
-        found = backends.backends()
-        assert list(found)[:len(backends.BUILTIN)] == list(backends.BUILTIN)
-        assert found["toy"].unavailable() is None
-        assert "ModuleNotFoundError" in found["broken"].unavailable()  # listed, not fatal
-    finally:
-        backends.backends.cache_clear()
+    yield backends.backends()
+    backends.backends.cache_clear()
+
+
+def test_plugins_load_from_entry_points(plugins):
+    assert list(plugins)[:len(backends.BUILTIN)] == list(backends.BUILTIN)
+    assert plugins["toy"].unavailable() is None
+    assert "ModuleNotFoundError" in plugins["broken"].unavailable()  # listed, not fatal
+
+
+def test_a_broken_plugin_leaves_the_apps_working(plugins, capsys):
+    from types import SimpleNamespace
+
+    from stickllm import demo
+
+    worker = demo.Worker(SimpleNamespace(publish=lambda *_, **__: None))
+    worker.rescan()  # what the demo does when it starts
+    broken = next(d for d in worker.devices if d["id"] == "broken")
+    assert "ModuleNotFoundError" in broken["reason"]
+    main_with("--list")
+    main_with("--devices")
+    assert "ModuleNotFoundError" in capsys.readouterr().out

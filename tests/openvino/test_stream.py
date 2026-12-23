@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("openvino")
 
-from stickllm.backends import STAGES  # noqa: E402
+from stickllm.backends.openvino import Myriad, OpenVinoCpu  # noqa: E402
 from stickllm.backends.openvino.graph import MASK_VALUE, ov  # noqa: E402
 from stickllm.backends.openvino.streamed import StreamedEngine, block_mask, block_rope, unpack_matmul  # noqa: E402
 from stickllm.chat import encode, load_chat  # noqa: E402
@@ -98,9 +98,10 @@ def test_last_pass_reports_timings(model_dir, device):
         assert finished == list(range(engine.config.layers)) and len(last["layer_seconds"]) == engine.config.layers
         assert last["tokens"] == 3 and last["link_bytes"] == engine.link_bytes_per_pass
         assert 0 < last["device_seconds"] <= last["seconds"], load
-        assert set(last["stages"]) <= set(STAGES), last["stages"]
+        named = (Myriad if device == "MYRIAD" else OpenVinoCpu).stage_labels
+        assert set(last["stages"]) <= set(named) - {"host"}, last["stages"]
         # a graph imported from the cache once reported a single "UNKNOWN" stage instead of the real ones
-        assert "matmul" in last["stages"] or "matmul_hw" in last["stages"], (load, last["stages"])
+        assert "matmul" in last["stages"] or "nce" in last["stages"], (load, last["stages"])
         info = engine.describe()
         assert info["mode"] == "streamed" and info["weights"] == "int4" and info["block"] == BLOCK
         assert info["link_bytes"] == engine.link_bytes_per_pass > info["weight_bytes"] > 0

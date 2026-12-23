@@ -1,7 +1,7 @@
 """OpenVINO: the Intel Neural Compute Stick 2, and the same graphs on OpenVINO's CPU plugin.
 
 The stick needs OpenVINO 2022.3, the last release with the MYRIAD plugin, which
-scripts/setup.sh builds. A recent OpenVINO (pip install openvino) has no MYRIAD
+scripts/myriad/setup.sh builds. A recent OpenVINO (pip install openvino) has no MYRIAD
 plugin, but its CPU plugin runs exactly the graphs the stick would, so the
 "openvino-cpu" backend checks them on any machine.
 
@@ -16,7 +16,8 @@ from .. import Backend
 
 # FP16 weights that fit in the stick's 512 MB with room for the graph and its buffers.
 RESIDENT_BYTES = 400e6
-STAGE_LABELS = {"matmul": "matmuls", "unpack": "unpacking quantized weights", "elementwise": "elementwise and reshapes",
+# graph.stage_of's stages; the stick splits matmuls between two kinds of unit.
+STAGE_LABELS = {"unpack": "unpacking quantized weights", "elementwise": "elementwise and reshapes",
                 "norm": "softmax and norms"}
 
 
@@ -52,18 +53,19 @@ class Myriad(OpenVinoBackend):
     link = "USB"
     sensor = "Myriad X die"
     device = "MYRIAD"
-    stage_labels = dict(STAGE_LABELS, matmul="matmuls on the SHAVE cores", matmul_hw="matmuls on the compute engine",
-                        host="USB and host")
+    stage_labels = {"matmul": "matmuls on the SHAVE cores", "nce": "matmuls on the neural compute engine",
+                    **STAGE_LABELS, "host": "USB and host"}
 
     def unavailable(self):
         try:
             from .graph import ov
         except ImportError:
-            return "needs OpenVINO 2022.3 built with its MYRIAD plugin (scripts/setup.sh)"
+            return "needs OpenVINO 2022.3 built with its MYRIAD plugin (scripts/myriad/setup.sh)"
         if "MYRIAD" in ov.Core().available_devices:
             return None
         if not ov.get_version().startswith("2022."):
-            return f"OpenVINO {ov.get_version().split('-')[0]} has no MYRIAD plugin; the stick needs 2022.3 (scripts/setup.sh)"
+            return (f"OpenVINO {ov.get_version().split('-')[0]} has no MYRIAD plugin; "
+                    "the stick needs 2022.3 (scripts/myriad/setup.sh)")
         return "no stick found on USB; plug it in, or replug it if it stopped answering"
 
 
@@ -73,7 +75,7 @@ class OpenVinoCpu(OpenVinoBackend):
     short = "CPU plugin"
     accelerator = False
     device = "CPU"
-    stage_labels = dict(STAGE_LABELS, host="Python and data copies")
+    stage_labels = {"matmul": "matmuls", **STAGE_LABELS, "host": "Python and data copies"}
 
     def unavailable(self):
         try:

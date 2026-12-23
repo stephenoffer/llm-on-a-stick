@@ -140,7 +140,7 @@ class ResidentEngine(Engine):
             info["notes"].append(f"{self.total_matmuls - len(off)} matmuls on the neural compute engine, {len(off)} on "
                                  f"SHAVE cores ({', '.join(self.shave_matmuls)})")
             info["layer_map"] = {
-                "columns": list(MATMULS), "legend": {"matmul_hw": "compute engine", "matmul": "SHAVE cores"},
-                "rows": [["matmul" if f"l{i}_{m}" in off else "matmul_hw" for m in MATMULS]
+                "columns": list(MATMULS), "legend": {"nce": "compute engine", "matmul": "SHAVE cores"},
+                "rows": [["matmul" if f"l{i}_{m}" in off else "nce" for m in MATMULS]
                          for i in range(self.config.layers)]}
         return info

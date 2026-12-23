@@ -1,14 +1,18 @@
-"""Chat with a small LLM on an Intel Neural Compute Stick 2, or any other backend.
+"""Chat with a small LLM on whatever hardware a backend drives: the Intel Neural
+Compute Stick 2, OpenVINO's CPU plugin, the host CPU, or one you add.
 
-    stickllm                                  SmolLM2 135M, on the stick if one is plugged in
+    stickllm                                  SmolLM2 135M, on the first accelerator that can run
     stickllm --model qwen3-0.6b               any model in --list
     stickllm --model granite4.2-3b            Granite 4.2 3B, LMArena's best at 3B parameters or fewer
     stickllm --draft lookup                   speculative decoding: guess tokens from the chat so far
     stickllm --draft model                    ... or with the model's small sibling on the host CPU
     stickllm --list                           the models, with their LMArena ratings
     stickllm --devices                        the backends, and whether each can run here
-    stickllm --device cpu                     the float32 numpy reference instead of the stick
+    stickllm --device cpu                     on the host CPU: the float32 numpy reference
     stickllm --prompt "..."                   answer one prompt and exit
+    stickllm --check --device NAME            check a backend against the float32 reference on
+                                              tiny models of every supported architecture
+    stickllm --check --model qwen3-0.6b       ... and on a real model: accuracy and seconds per pass
     stickllm-demo                             pop-up window: switch models, watch the hardware
 """
 
@@ -25,9 +29,11 @@ from rich.text import Text
 
 from . import backends
 from .chat import Conversation, load_chat
+from .check import FAMILIES, run_checks
 from .models import ARENA_SNAPSHOT, DRAFTERS, MODELS, download, load_drafter, load_engine
 
 BARS = "▁▂▃▄▅▆▇█"
+DEFAULT_MODEL = "smollm2-135m"
 
 
 def sparkline(values):
@@ -77,8 +83,10 @@ class Telemetry:
         fill = int(24 * cached / self.engine.max_len)
         grid.add_row("context", f"[yellow]{'█' * fill}{'░' * (24 - fill)}[/] {cached}/{self.engine.max_len}")
         if self.backend.link and self.info.get("link_bytes"):
-            what = "weights and KV cache" if self.info.get("mode") == "streamed" else "the whole KV cache"
-            grid.add_row(self.backend.link, f"{self.info['link_bytes'] / 1e6:.1f} MB per pass ({what} ride along)")
+            detail = f"{self.info['link_bytes'] / 1e6:.1f} MB per pass"
+            if self.info.get("mode") == "streamed" and self.info.get("weight_bytes"):
+                detail += f", {self.info['weight_bytes'] / 1e6:.0f} MB of it weights"
+            grid.add_row(self.backend.link, detail)
         return grid
 
 
@@ -125,14 +133,19 @@ def run_turn(console, conversation, telemetry, prompt, max_new_tokens):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", choices=MODELS, default="smollm2-135m", metavar="MODEL",
-                        help="one of --list (default smollm2-135m)")
+    parser.add_argument("--model", choices=MODELS, metavar="MODEL", help=f"one of --list (default {DEFAULT_MODEL})")
     parser.add_argument("--list", action="store_true", help="list the models and exit")
-    parser.add_argument("--device", default="auto",
-                        help="a backend from --devices; auto (the default) picks the stick if it is plugged in")
+    parser.add_argument("--device", default="auto", help="a backend from --devices; auto (the default) picks the "
+                                                         "first accelerator that can run, else the host CPU")
     parser.add_argument("--devices", action="store_true", help="list the backends and exit")
+    parser.add_argument("--check", action="store_true",
+                        help="check --device against the float32 reference and exit: tiny models of every "
+                             "architecture, then --model if given (with --weights)")
+    parser.add_argument("--family", choices=FAMILIES, action="append",
+                        help="with --check: only this architecture (repeat for more)")
     parser.add_argument("--draft", choices=DRAFTERS, default="off",
-                        help="streamed models: speculative decoding with prompt lookup or a draft model")
+                        help="speculative decoding with prompt lookup or a draft model, on engines that run "
+                             "several tokens per pass")
     parser.add_argument("--weights", default="int4", help="streamed models: int4 (default), int4g<group> or int8")
     parser.add_argument("--block", type=int, default=8, help="streamed models: prompt tokens per weight upload")
     parser.add_argument("--prompt", help="answer this one prompt and exit")
@@ -158,6 +171,9 @@ def main():
     except ValueError as error:
         console.print(f"[red]{error}[/]  (stickllm --devices lists what can run here)")
         sys.exit(1)
+    if args.check:
+        sys.exit(0 if run_checks(console, backend, args.family, args.model, args.weights) else 1)
+    args.model = args.model or DEFAULT_MODEL
     try:
         chat(console, args, backend)
     finally:
@@ -166,14 +182,15 @@ def main():
 
 
 def model_table():
-    stick = backends.backends()["myriad"]
+    """The models, with how each accelerator backend would hold them (Backend.mode)."""
+    holders = [b for b in backends.backends().values() if b.accelerator and b.mode(1.0) is not None]
     table = Table(title=f"models (LMArena text ratings as of {ARENA_SNAPSHOT})")
-    for column in ("model", "name", "params", "on the stick", "LMArena", "draft model"):
+    for column in ("model", "name", "params", *(f"on the {b.short}" for b in holders), "LMArena", "draft model"):
         table.add_column(column, justify="right" if column in ("params", "LMArena") else "left")
     for key, m in MODELS.items():
         arena = f"{m['arena']['rating']:.0f}  #{m['arena']['rank']}" if m["arena"] else "-"
-        mode = "streamed int4" if stick.mode(m["params"]) == "streamed" else "resident FP16"
-        table.add_row(key, m["name"], f"{m['params']:.2f} B", mode, arena, m["draft"] or "-")
+        modes = (b.mode(m["params"]) for b in holders)
+        table.add_row(key, m["name"], f"{m['params']:.2f} B", *modes, arena, m["draft"] or "-")
     return table
 
 

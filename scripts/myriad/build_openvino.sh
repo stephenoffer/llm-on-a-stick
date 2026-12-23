@@ -3,12 +3,12 @@
 # Stick 2) plugin -- from source, patch it, and register its Python bindings in
 # the project venv. Intel never shipped MYRIAD for Apple Silicon; this builds it.
 #
-#   PYTHON=.venv/bin/python scripts/build_openvino.sh
+#   PYTHON=.venv/bin/python scripts/myriad/build_openvino.sh
 #
 # Needs: cmake, ninja, pkg-config, libusb  (brew install cmake ninja pkg-config libusb)
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SRC="$ROOT/third_party/openvino"
 PYTHON="${PYTHON:-$ROOT/.venv/bin/python}"
 PY_VER="$("$PYTHON" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')"

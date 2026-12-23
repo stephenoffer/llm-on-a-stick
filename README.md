@@ -1,15 +1,23 @@
 # LLM on a Stick
 
-**Chat with Llama 3.2, Qwen3, Gemma 3, Phi-4 and Granite 4 on a 2018 Intel Neural
-Compute Stick 2.**
+**Run Llama 3.2, Qwen3, Gemma 3, Phi-4 and Granite 4 on small accelerators, starting with
+a 2018 Intel Neural Compute Stick 2. Bring your own hardware: a backend is one class, and
+one command checks it.**
 
 [![CI](https://github.com/stephenoffer/llm-on-a-stick/actions/workflows/ci.yml/badge.svg)](https://github.com/stephenoffer/llm-on-a-stick/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-The stick's Myriad X VPU was built to run CNNs. It holds 512 MB, computes only in FP16,
-has no dynamic shapes and keeps no state between calls, and Intel dropped it from
-OpenVINO after the 2022.3 release. stickllm runs 23 current small language models on it
-anyway, up to 4B parameters, from an Apple Silicon Mac that Intel never supported.
+stickllm splits an LLM runtime in two. Everything that doesn't depend on the hardware is
+shared: reading checkpoints of 10 architectures, a float32 reference, quantization, FP16
+calibration, chat templates, speculative decoding, a terminal chat and a demo app. A
+*backend* turns a checkpoint into decode steps on one kind of hardware, and the rest
+works with any backend.
+
+The first backend is the hard case. The stick's Myriad X VPU was built to run CNNs. It
+holds 512 MB, computes only in FP16, has no dynamic shapes and keeps no state between
+calls, and Intel dropped it from OpenVINO after the 2022.3 release. stickllm runs 23
+current small language models on it anyway, up to 4B parameters, from an Apple Silicon
+Mac that Intel never supported.
 
 ![Gemma 3 1B on the stick in the demo, guessing ahead from the conversation](docs/demo.png)
 
@@ -23,10 +31,15 @@ anyway, up to 4B parameters, from an Apple Silicon Mac that Intel never supporte
 - **A pop-up app** to switch models and watch the hardware work: where each pass's time
   goes, layers lighting up as their weights stream through, guesses kept and missed, and
   the chip's temperature.
-- **Checked against a reference.** A float32 numpy implementation matches Hugging Face
-  transformers, and the tests hold every engine to it on each supported architecture.
-- **Bring your own hardware.** The stick is one backend. Adding another accelerator takes
-  one class and one test: see [Adding hardware](docs/adding-hardware.md).
+- **Any hardware.** A backend says whether its device is here and runs a decode step on
+  it. It can live in this repository or in your own package, which stickllm finds once
+  it's installed. See [Adding hardware](docs/adding-hardware.md).
+- **One command to check a backend.** `stickllm --check --device NAME` holds it to the
+  float32 reference on tiny models of all 10 supported architectures, and on a real model
+  if you name one. The check ships with the package, so a backend in its own package
+  passes the same test as the built-in ones.
+- **Checked against transformers.** The float32 numpy reference matches Hugging Face
+  transformers on every supported architecture.
 
 ## Quick start
 
@@ -48,7 +61,7 @@ own graphs on OpenVINO's CPU plugin, install the `openvino` extra:
 ```bash
 brew install cmake ninja pkg-config libusb
 git clone https://github.com/stephenoffer/llm-on-a-stick && cd llm-on-a-stick
-scripts/setup.sh            # a Python 3.10 venv, then OpenVINO 2022.3.2 with its MYRIAD plugin (about 5 min on an M3 Pro)
+scripts/myriad/setup.sh     # a Python 3.10 venv, then OpenVINO 2022.3.2 with its MYRIAD plugin (about 5 min on an M3 Pro)
 .venv/bin/stickllm-demo
 ```
 
@@ -98,9 +111,31 @@ upload.
 | `openvino-cpu` | any CPU OpenVINO supports | the stick's exact graphs on OpenVINO's CPU plugin, to check them without a stick |
 | `cpu` | any CPU | the float32 numpy reference |
 
-`--device auto`, the default, picks the stick when it's plugged in and the host CPU
-otherwise. Want your accelerator in this table? [Adding hardware](docs/adding-hardware.md)
-covers the backend contract, a skeleton, and the test your backend has to pass.
+`--device auto`, the default, picks the first accelerator that can run and the host CPU
+otherwise. The "on the stick" column in [Models](#models) is the stick's choice; each
+backend decides for itself how to hold a model.
+
+### Add yours
+
+1. **Write a backend**: a `Backend` that says whether your device is here, and an
+   `Engine` that runs a model's decode step on it. `stickllm/backends/cpu.py` is a
+   complete one in 24 lines; reuse the shared quantization and FP16 calibration if your
+   device needs them.
+2. **Register it**, in `stickllm/backends/__init__.py` or from your own package:
+
+   ```toml
+   [project.entry-points."stickllm.backends"]
+   mychip = "mychip_stickllm:MyChip"
+   ```
+
+3. **Check it**: `stickllm --check --device mychip` has to pass, and
+   `stickllm --check --device mychip --model qwen3-0.6b` gives the accuracy and speed
+   numbers for a real model. Then `stickllm-demo` shows your hardware: its stages, link,
+   temperature and layers, as far as your backend reports them.
+
+[Adding hardware](docs/adding-hardware.md) has the contract, a skeleton and ideas for
+hardware nobody has written a backend for yet: Intel GPUs and NPUs, Hailo-8, the
+RK3588's NPU, Apple's Neural Engine and the Coral Edge TPU.
 
 ## The demo
 
@@ -119,19 +154,19 @@ name at the top, and a performance panel on the right that you can hide.
   highlighted as they arrive. Each reply ends with its token count, time, decode speed
   and tokens per pass. Reloading the page brings back the turns the model still has in
   context, and a bar under the message box shows how full the context is.
-- **Performance panel**: decode speed, seconds and tokens per pass, and the die
-  temperature from the stick's own sensor. Below them, a stacked bar per pass split by
-  where the time went (matmuls on the SHAVE cores or the compute engine, unpacking
-  quantized weights, elementwise work, norms, and USB plus host), a strip that lights
-  each layer as its weights stream through, the last pass's guesses, and the bytes each
-  pass moves over USB.
+- **Performance panel**: decode speed, seconds and tokens per pass, and the device's
+  temperature if it has a sensor. Below them, a stacked bar per pass split by where the
+  time went, in the stages the backend names (on the stick: matmuls on the SHAVE cores
+  or the compute engine, unpacking quantized weights, elementwise work, norms, and USB
+  plus host), a strip that lights each layer as its weights stream through, the last
+  pass's guesses, and the bytes each pass moves over the device's link.
 
 The window is a Chrome app window if Chrome is installed, else a browser tab. The server
 listens on 127.0.0.1 only and opens the window on a one-time link that sets an HttpOnly,
 SameSite=Strict session cookie. Every other request needs that cookie and a 127.0.0.1
-`Host`, and POSTs need a same-origin `Origin`, so other web pages can't drive the stick.
-Quitting waits for the pass in flight, because killing a process mid-inference can hang
-the stick.
+`Host`, and POSTs need a same-origin `Origin`, so other web pages can't drive your
+hardware. Quitting waits for the pass in flight, because killing a process
+mid-inference can hang a device; the stick is one that hangs.
 
 ## The terminal chat
 
@@ -143,15 +178,16 @@ stickllm --model llama3.2-1b --weights int8          # twice the USB traffic, cl
 stickllm --model gemma3-1b --draft lookup            # guess tokens from the conversation
 stickllm --model smollm2-1.7b --draft model          # ... or with SmolLM2 135M on the host CPU
 stickllm --prompt "Write a haiku about USB sticks"   # one answer, then exit
-stickllm --device cpu                                # the float32 reference instead of the stick
+stickllm --device cpu                                # on the host CPU: the float32 reference
+stickllm --check --device openvino-cpu               # check a backend against the reference
 ```
 
-A model's first run on the stick downloads it, calibrates on the CPU and quantizes. The
+A model's first run on an OpenVINO backend downloads it, calibrates on the CPU and quantizes. The
 results are cached in `~/.cache/stickllm` (or `$STICKLLM_CACHE`), keyed by the source
 code, so later starts take seconds. Entries from older versions are never read again and
 can be deleted.
 
-## How it works
+## How the stick backend works
 
 A straight port of a language model runs on the stick, but every answer comes out as
 garbage. The fixes, in short:
@@ -172,8 +208,9 @@ garbage. The fixes, in short:
   split per matmul, clipping search, and scales shifted clear of FP16's subnormals, which
   the VPU flushes to zero.
 
-[How it works](docs/how-it-works.md) has the whole story with measurements: the runtime
-build, each precision fix, streaming, quantization, speculative decoding and the tests.
+[How the stick backend works](docs/how-it-works.md) has the whole story with
+measurements: the runtime build, each precision fix, streaming, quantization,
+speculative decoding and the tests.
 
 On the stick, against the float32 reference with the same weights:
 
@@ -185,7 +222,7 @@ On the stick, against the float32 reference with the same weights:
 | Gemma 3 1B (int4, QAT) | 0.995 | 97.9% | 4.21 |
 | Gemma 3 270M (int4, QAT) | 0.948 | 89.6% | 0.75 |
 
-## Limitations
+## Limitations on the stick
 
 - Streamed models are slow: every pass uploads all the weights, so a 1B model in int4
   makes about one pass every 4 to 6 seconds. Speculative decoding helps most when the
@@ -207,14 +244,16 @@ On the stick, against the float32 reference with the same weights:
 |---|---|
 | `stickllm/backends/` | the backend contract and registry; `cpu.py`, the smallest backend |
 | `stickllm/backends/openvino/` | the stick (`myriad`) and `openvino-cpu`: graphs, resident and streamed engines, compute-unit routing |
+| `stickllm/check.py` | `stickllm --check`: tiny checkpoints of every architecture, and the check every backend has to pass |
 | `stickllm/weights.py` | safetensors reader (no torch), `ModelConfig` for every family, weight folding, RoPE scaling |
 | `stickllm/reference.py` | the float32 numpy decode step every backend is checked against |
 | `stickllm/quant.py`, `calibrate.py` | int8/int4 quantization, the Q4_0 grid, gain splits; FP16 value ranges |
 | `stickllm/chat.py`, `speculate.py` | chat templates, sampling, multi-turn cache reuse; prompt lookup and draft models |
 | `stickllm/models.py` | the model list, with LMArena ratings and draft pairs |
 | `stickllm/__main__.py`, `demo.py`, `demo.html` | the terminal chat, and the pop-up demo's server and page |
-| `scripts/` | the OpenVINO build, accuracy checks against transformers and on the device, benchmarks |
-| `patches/` | OpenVINO fixes: the force reset, and compile-only mode |
+| `tests/`, `tests/openvino/` | the shared code's tests and the backend check; the OpenVINO backends' own tests |
+| `scripts/` | the reference against transformers on real checkpoints, what quantization costs |
+| `scripts/myriad/`, `patches/` | the stick's setup and OpenVINO 2022.3 build with its fixes, benchmarks and probes |
 
 ## Contributing
 

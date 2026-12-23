@@ -1,7 +1,7 @@
 """Decode and prompt speed on the Neural Compute Stick 2.
 
-    .venv/bin/python scripts/bench.py [--contexts 64,128,256,512]
-    .venv/bin/python scripts/bench.py --model llama3.2-1b --weights int4,int8 --blocks 1,8
+    .venv/bin/python scripts/myriad/bench.py [--contexts 64,128,256,512]
+    .venv/bin/python scripts/myriad/bench.py --model llama3.2-1b --weights int4,int8 --blocks 1,8
 
 Resident models (SmolLM2): each context is its own compiled graph, and the whole
 KV cache crosses USB every step, so latency grows with the context.

@@ -76,7 +76,7 @@ def download(key, local_only=False):
 
 def load_engine(key, device="auto", model_dir=None, context=256, weights="int4", block=8, profile=False, log=print):
     """Start MODELS[key] on `device`, a Backend or a backend's name ("auto" picks
-    the stick if it is plugged in); return (backend, engine)."""
+    the first accelerator that can run, else the host CPU); return (backend, engine)."""
     backend = device if isinstance(device, backends.Backend) else backends.get(device)
     engine = backend.load(model_dir or download(key), context=context, weights=weights, block=block,
                           profile=profile, log=log, qat=MODELS[key].get("qat", False))

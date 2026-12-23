@@ -10,8 +10,8 @@ hardware, and the rest of stickllm drives every backend the same way.
 To add hardware, subclass Backend and Engine (cpu.py is the smallest example,
 openvino/ the Neural Compute Stick 2), then either add the class to BUILTIN or
 publish it from your own package under the "stickllm.backends" entry point
-group. docs/adding-hardware.md walks through it, and tests/test_backends.py
-checks any backend against the reference.
+group. docs/adding-hardware.md walks through it, and `stickllm --check --device
+NAME` (check.py) checks any backend against the reference.
 """
 
 import hashlib
@@ -25,11 +25,6 @@ from pathlib import Path
 # the code that made them (see cache_key) so that a code change never reads a stale one.
 CACHE_DIR = Path(os.environ.get("STICKLLM_CACHE")
                  or Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "stickllm")
-
-# The buckets an engine reports a pass's device time in (Engine.last_pass["stages"]).
-# The demo gives each one the same color on every backend; Backend.stage_labels
-# says what each means on that hardware, and "host" names the rest of the pass.
-STAGES = ("matmul", "matmul_hw", "unpack", "elementwise", "norm")
 
 # How an engine holds the model: "resident" on the device, "streamed" (quantized
 # weights sent a layer at a time, every pass; takes `weights` and `block`), or
@@ -51,9 +46,9 @@ class Engine:
 
     An engine that changes the weights (quantizes them, say) also implements
     effective_linears(): the float32 matrices it really multiplies by, named as
-    weights.linear_weights names them, with lm_head. tests/test_backends.py then
-    checks its arithmetic against the reference running those same weights,
-    apart from what the change itself costs.
+    weights.linear_weights names them, with lm_head. check.py then checks its
+    arithmetic against the reference running those same weights, apart from
+    what the change itself costs.
     """
 
     block = 1
@@ -61,8 +56,8 @@ class Engine:
     on_layer = None  # on_layer(index, seconds)
     # Replaced (never mutated) after each pass. Optional keys: seconds, tokens,
     # link_bytes (sent over Backend.link), device_seconds (time the device was
-    # busy, None if not measured), stages ({STAGES key: seconds}, adding up to
-    # device_seconds) and layer_seconds (per layer).
+    # busy, None if not measured), stages ({Backend.stage_labels key: seconds},
+    # adding up to device_seconds) and layer_seconds (per layer).
     last_pass = {}
 
     def step(self, token, position):
@@ -80,8 +75,9 @@ class Engine:
         """What the terminal chat and the demo show about the loaded model:
         mode (one of MODES), weights (e.g. "int4"), device_name, load_seconds,
         link_bytes and weight_bytes per pass, notes (lines of detail), and
-        optionally layer_map: {"columns": [...], "rows": [[STAGES key, ...] per
-        layer], "legend": {key: label}}, which unit runs each matmul."""
+        optionally layer_map: {"columns": [...], "rows": [[stage, ...] per
+        layer], "legend": {stage: label}}, which unit runs each matmul, with
+        stages named as in Backend.stage_labels."""
         return {}
 
     def temperature(self):
@@ -99,7 +95,10 @@ class Backend:
     accelerator = True  # False if it runs on the host CPU; --device auto picks an accelerator first
     link = None  # the bus a pass's data crosses, e.g. "USB"; None if there is none
     sensor = None  # what Engine.temperature() reads, e.g. "Myriad X die"
-    stage_labels = {"host": "host"}  # STAGES key (and "host") -> what that time is on this hardware
+    # The stages an engine reports device time in (Engine.last_pass["stages"]), in
+    # the order the demo colors them, at most five, each with what it is on this
+    # hardware; plus "host", what the rest of a pass is. The names are the backend's own.
+    stage_labels = {"host": "host"}
 
     def unavailable(self):
         """None if this backend can run here; otherwise why not, in a short
@@ -137,6 +136,9 @@ class _Broken(Backend):
 
     def unavailable(self):
         return self.error
+
+    def mode(self, params):
+        return None  # never loaded: it is unavailable
 
 
 @lru_cache(maxsize=None)

@@ -18,12 +18,12 @@
   --classic-hover: #0a78c8;
   --energy: #00c7fd;         /* Intel Energy Blue: what is live right now */
   --danger: #f0a3a3;
-  /* device stages (backends.STAGES), validated on --panel (dark): fixed order, color follows the stage */
-  --s-matmul: #00a6dc;
-  --s-matmul_hw: #d88a17;
-  --s-unpack: #e8578f;
-  --s-elementwise: #8d7cf2;
-  --s-norm: #72a830;
+  /* device stages, in the order the backend's stage_labels lists them; validated on --panel (dark) */
+  --s-1: #00a6dc;
+  --s-2: #d88a17;
+  --s-3: #e8578f;
+  --s-4: #8d7cf2;
+  --s-5: #72a830;
   --s-host: #5b6e88;
   --ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
   --code: "SF Mono", Menlo, ui-monospace, monospace;
@@ -142,7 +142,7 @@ h2 small { color: var(--muted); font-weight: 400; font-size: 12px; text-align: r
 .note { color: var(--faint); font-size: 12px; margin: 0; }
 .strip { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; height: 40px; }
 .strip .l { display: flex; flex-direction: column; justify-content: flex-end; background: var(--raised); border-radius: 2px; overflow: hidden; }
-.strip .l i { display: block; background: var(--s-matmul); opacity: .55; height: 0; }
+.strip .l i { display: block; background: var(--s-1); opacity: .55; height: 0; }
 .strip .l.on { background: rgba(0,199,253,.22); }
 .strip .l.on i { background: var(--energy); opacity: 1; }
 .routes { display: grid; grid-template-columns: 50px minmax(0, 1fr); gap: 3px 8px; align-items: center; font-size: 11px; color: var(--muted); }
@@ -179,7 +179,7 @@ dialog::backdrop { background: rgba(3,8,15,.65); }
 .row.selected { background: rgba(0,104,181,.3); }
 .row .size { color: var(--muted); text-align: right; }
 .row .arena { display: flex; align-items: center; justify-content: flex-end; gap: 6px; color: var(--muted); }
-.row .arena i { height: 4px; border-radius: 2px; background: var(--s-matmul); }
+.row .arena i { height: 4px; border-radius: 2px; background: var(--s-1); }
 .row .disk { width: 6px; height: 6px; border-radius: 50%; border: 1px solid var(--faint); justify-self: center; }
 .row .disk.on { background: var(--muted); border-color: var(--muted); }
 .list-key { display: grid; grid-template-columns: 1fr 48px 92px 14px; gap: 10px; padding: 8px 10px 0; color: var(--faint); font-size: 11px; text-align: right; }
@@ -190,10 +190,10 @@ dialog::backdrop { background: rgba(3,8,15,.65); }
 .detail ul { margin: 8px 0 0; padding-left: 18px; font-size: 13px; }
 .detail li { margin: 2px 0; }
 .detail li::marker { color: var(--energy); }
-.settings { display: grid; grid-template-columns: 62px 1fr; gap: 8px 10px; align-items: center; margin-top: auto; padding-top: 16px; border-top: 1px solid var(--line); }
+.settings { display: grid; grid-template-columns: 62px minmax(0, 1fr); gap: 8px 10px; align-items: center; margin-top: auto; padding-top: 16px; border-top: 1px solid var(--line); }
 .settings > span { color: var(--muted); font-size: 13px; }
-.seg { display: flex; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 2px; }
-.seg button { flex: 1; border: 0; background: none; border-radius: 6px; padding: 4px 6px; cursor: pointer; color: var(--muted); white-space: nowrap; font-size: 13px; }
+.seg { display: flex; flex-wrap: wrap; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 2px; }
+.seg button { flex: 1 1 auto; border: 0; background: none; border-radius: 6px; padding: 4px 6px; cursor: pointer; color: var(--muted); white-space: nowrap; font-size: 13px; }
 .seg button:hover:not(:disabled) { color: var(--text); }
 .seg button[aria-pressed="true"] { background: var(--classic); color: #fff; }
 .seg button:disabled { opacity: .35; cursor: default; }
@@ -240,7 +240,7 @@ dialog::backdrop { background: rgba(3,8,15,.65); }
     <span class="status" id="status" role="status"><i></i><span>Connecting</span></span>
     <button class="ghost" id="new-chat" title="Start a new conversation"><svg><use href="#i-plus"/></svg><span class="label">New chat</span></button>
     <button class="ghost" id="toggle" aria-pressed="true" title="Show or hide performance"><svg><use href="#i-panel"/></svg><span class="label">Performance</span></button>
-    <button class="ghost" id="quit" title="Finish the pass in flight, release the stick and stop the server">Quit</button>
+    <button class="ghost" id="quit" title="Finish the pass in flight, release the device and stop the server">Quit</button>
   </header>
 
   <div class="body">
@@ -332,12 +332,13 @@ const css = (name) => getComputedStyle(document.documentElement).getPropertyValu
 const fmt = (x, d = 1) => (x == null || !isFinite(x)) ? "–" : x.toFixed(d);
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-// Where a pass's time went, in the buckets every backend reports (backends.STAGES) plus
-// the rest of the pass ("host"). Fixed order; the color follows the bucket on every backend.
-const GROUPS = ["matmul", "matmul_hw", "unpack", "elementwise", "norm", "host"];
-const stageColor = (key) => css(`--s-${key}`);
+// Where a pass's time went: the device stages the loaded backend names in stage_labels
+// (at most five, in its order, each keeping its color), then the rest of the pass ("host").
+const stageKeys = () => Object.keys((state && state.loaded && state.loaded.stage_labels) || {}).filter((k) => k !== "host");
+const groups = () => [...stageKeys(), "host"];
+const stageColor = (key) => { const i = stageKeys().indexOf(key); return css(i < 0 ? "--s-host" : `--s-${i + 1}`); };
 function groupTimes(pass) {
-  const t = Object.fromEntries(GROUPS.map((g) => [g, 0]));
+  const t = Object.fromEntries(groups().map((g) => [g, 0]));
   for (const [stage, seconds] of Object.entries(pass.stages || {})) if (stage in t) t[stage] += seconds;
   t.host = Math.max(pass.seconds - (pass.device_seconds || 0), 0);
   return t;
@@ -345,11 +346,10 @@ function groupTimes(pass) {
 const groupName = (g) => (state && state.loaded && state.loaded.stage_labels[g]) || g;
 const device = (id) => state.devices.find((d) => d.id === id);
 const accelerators = () => state.devices.filter((d) => d.accelerator);
-const lower = (name) => /^[A-Z][a-z]/.test(name) ? name[0].toLowerCase() + name.slice(1) : name;  // "Stick" mid-sentence, not "CPU"
 
 const STARTERS = [
   ["Repeat this list exactly, then add one more color: red, orange, yellow, green, blue, indigo.", "Copies text from the chat, so guessing ahead pays off"],
-  ["In two sentences, what is a vision processing unit?", "A short factual answer"],
+  ["In two sentences, what is a neural processing unit?", "A short factual answer"],
   ["Write a haiku about a computer that lives inside a USB stick.", "Something creative"],
 ];
 
@@ -378,8 +378,9 @@ function renderHero() {
   if (state.busy === "loading") {
     hero.append(el("div", "spinner"), el("h1", "", pendingName ? `Loading ${pendingName}` : "Loading a model"), el("p", "", lastLog || "Starting"));
   } else if (!loaded) {
-    hero.append(el("h1", "", "Run a language model on a USB stick"),
-                el("p", "", `${state.models.length} small models, streamed through the Myriad\u00a0X VPU of an Intel Neural Compute Stick\u00a02.`));
+    const ready = accelerators().find((d) => !d.reason);
+    hero.append(el("h1", "", ready ? `Run a language model on the ${ready.label}` : "Run a language model on this computer"),
+                el("p", "", `${state.models.length} small models. Pick one and the hardware to run it on.`));
     const b = el("button", "btn primary", "Choose a model"); b.onclick = openPicker; hero.append(b);
     if (missing.length && missing.length === accelerators().length)
       missing.forEach((d) => hero.append(el("p", "warn", `${d.label}: ${d.reason}. Then press Rescan in the model picker.`)));
@@ -397,9 +398,12 @@ function renderHero() {
 
 function describe(info) {
   const where = info.mode === "streamed" ? `${info.weights} weights stream ${info.link ? `over ${info.link} ` : ""}a layer at a time, ${info.layers} layers per pass`
-              : info.mode === "resident" ? `${info.weights} weights resident on the ${lower(info.short)}, ${info.layers} layers in one graph`
-              : `${info.weights} on the host CPU, for comparison`;
-  return `${where}. ${info.drafter ? `Guessing ahead with ${info.drafter}.` : "Guessing ahead is off."}`;
+              : info.mode === "resident" ? `${info.weights} weights resident on the ${info.short}, ${info.layers} layers`
+              : `${info.weights} weights on this computer's CPU`;
+  const guessing = info.drafter ? `Guessing ahead with ${info.drafter}.`
+                 : settings.drafter !== "off" && info.tokens_per_pass === 1 ? `Guessing ahead is off: the ${info.short} runs one token per pass.`
+                 : "Guessing ahead is off.";
+  return `${where}. ${guessing}`;
 }
 
 function addUser(text) {
@@ -617,8 +621,8 @@ function renderDetail() {
   d.append(el("h3", "", m.name));
   const dev = device(settings.device), mode = dev.modes[m.key];
   d.append(el("p", "", mode === "streamed" ? `Streamed: quantized weights cross ${dev.link ? `the ${dev.link} link` : "to the device"} a layer at a time, every pass.`
-                     : mode === "resident" ? `Resident: the whole model stays on the ${lower(dev.short)} in FP16.`
-                     : "Runs in float32 on this computer's CPU."));
+                     : mode === "resident" ? `Resident: the whole model stays on the ${dev.short}.`
+                     : "Runs on this computer's CPU."));
   const facts = [m.downloaded ? `${m.layers} layers, ${m.heads} heads, ${(m.disk_bytes / 1e9).toFixed(1)} GB on disk`
                               : `About ${(m.params * 2).toFixed(1)} GB to download on first load`,
                  m.arena ? `LMArena ${m.arena.rating.toFixed(1)}, rank ${m.arena.rank}` : "Not on the LMArena leaderboard"];
@@ -650,13 +654,14 @@ function renderSettings() {
   segment("sw-drafter", [["off", "Off"], ["lookup", "From chat", "Guess by copying text already in the conversation"],
                          ["model", "Draft model", m.draft ? `${nameOf(m.draft)} guesses on the host CPU` : "No smaller sibling"]],
           settings.drafter, (v) => settings.drafter = v,
-          (v) => v === "off" || (streamed && settings.block > 1 && (v !== "model" || !!m.draft)));
-  const where = dev.accelerator ? `the ${lower(dev.short)}` : "the device";
+          // a streamed model's block is set here; any other engine says at load whether it runs blocks
+          (v) => v === "off" || ((!streamed || settings.block > 1) && (v !== "model" || !!m.draft)));
+  const where = `the ${dev.short}`;
   $("hint").textContent = !dev.accelerator && missing.length ? `${missing[0].label}: ${missing[0].reason}, then press Rescan.`
-    : dev.modes[m.key] === "host" ? "Runs the float32 reference on this computer, for comparison."
-    : !streamed ? `One token per pass: the whole model is compiled onto ${where}.`
-    : settings.drafter === "off" ? "Every pass uploads all the weights once. A block lets one upload serve several prompt tokens."
-    : `Guessed tokens ride along in the block, so ${where} checks them in the time one token takes.`;
+    : streamed && settings.drafter === "off" ? "Every pass uploads all the weights once. A block lets one upload serve several prompt tokens."
+    : streamed ? `Guessed tokens ride along in the block, so ${where} checks them in the time one token takes.`
+    : settings.drafter !== "off" ? `Guesses ride along if ${where} runs several tokens per pass; if it runs one, guessing stays off.`
+    : dev.modes[m.key] === "host" ? "Runs on this computer's CPU." : `The whole model stays on ${where}.`;
 }
 $("load").onclick = () => {
   pendingName = nameOf(selected); lastLog = "";
@@ -753,7 +758,7 @@ function renderStages(p) {
   const t = groupTimes(p), total = p.seconds;
   $("stage-total").textContent = `${fmt(total, 3)} s`;
   const bar = $("stagebar"), list = $("stages"); bar.replaceChildren(); list.replaceChildren();
-  for (const g of GROUPS) {
+  for (const g of groups()) {
     if (!t[g]) continue;
     const seg = el("i"); seg.style.background = stageColor(g); seg.style.flex = String(t[g]); seg.title = groupName(g); bar.append(seg);
     const sw = el("span", "sw"); sw.style.background = stageColor(g);
@@ -776,7 +781,7 @@ function drawScope() {
   passes.forEach((p, i) => {
     const x = w - (passes.length - i) * slot + 1, t = groupTimes(p);
     let y = h;
-    for (const grp of GROUPS) {
+    for (const grp of groups()) {
       if (!t[grp]) continue;
       const hh = (h - top) * t[grp] / max;
       g.fillStyle = stageColor(grp); g.fillRect(x, y - hh, bw, Math.max(hh - 1, 0.5));  // 1 px gap between stacked parts
@@ -794,7 +799,7 @@ $("scope").addEventListener("mousemove", (ev) => {
   if (!hit) return hideTip();
   const p = hit.p, t = groupTimes(p);
   const lines = [`${p.phase === "prefill" ? "prompt" : "decode"} pass: ${fmt(p.seconds, 3)} s, ${p.tokens} in, ${p.emitted || (p.phase === "prefill" ? 0 : 1)} out`];
-  GROUPS.forEach((grp) => { if (t[grp]) lines.push(`${groupName(grp).padEnd(30)}${(t[grp] * 1000).toFixed(0).padStart(6)} ms`); });
+  groups().forEach((grp) => { if (t[grp]) lines.push(`${groupName(grp).padEnd(30)}${(t[grp] * 1000).toFixed(0).padStart(6)} ms`); });
   showTip(ev, lines.join("\n"));
 });
 $("scope").addEventListener("mouseleave", hideTip);
@@ -813,7 +818,7 @@ function onHost(h) {
   const rows = [];
   const link = loaded && loaded.link && loaded.link_bytes ? loaded.link : null;
   if (link) rows.push([`over ${link} each pass`, mb(loaded.link_bytes)]);
-  if (loaded && loaded.weight_bytes) rows.push([link && loaded.mode === "streamed" ? "of it, weights" : loaded.mode === "streamed" ? "weights per pass" : `weights on the ${lower(loaded.short)}`, mb(loaded.weight_bytes)]);
+  if (loaded && loaded.weight_bytes) rows.push([link && loaded.mode === "streamed" ? "of it, weights" : loaded.mode === "streamed" ? "weights per pass" : `weights on the ${loaded.short}`, mb(loaded.weight_bytes)]);
   const last = passes[passes.length - 1];
   if (link && last && last.device_seconds != null) rows.push([`${link} and host time, last pass`, `${fmt(last.seconds - last.device_seconds, 2)} s`]);
   rows.push(["host CPU, this process", `${fmt(h.cpu_percent, 0)}%`], ["peak host memory", `${(h.peak_rss / 1e9).toFixed(2)} GB`]);

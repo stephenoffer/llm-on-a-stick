@@ -29,3 +29,20 @@ jobs:
           restore-keys: hf-
       - name: Test
         run: .venv/bin/python -m pytest -q -rs
+
+  check-without-torch:
+    # What a hardware engineer runs: the package alone, no torch or transformers.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python .
+      - name: Check the host CPU backend
+        run: |
+          if .venv/bin/python -c "import torch" 2>/dev/null; then echo "torch got installed"; exit 1; fi
+          .venv/bin/stickllm --devices
+          .venv/bin/stickllm --check --device cpu

@@ -1,10 +1,7 @@
-import sys
-from pathlib import Path
-
 import pytest
 from huggingface_hub import snapshot_download
 
-sys.path.insert(0, str(Path(__file__).parent))  # tests/families.py
+from stickllm import check
 
 MODEL_ID = "HuggingFaceTB/SmolLM2-135M-Instruct"
 
@@ -15,11 +12,7 @@ def model_dir():
 
 
 @pytest.fixture(scope="session")
-def checkpoints(tmp_path_factory, model_dir):
-    """{family: directory} of tests/families.py's tiny checkpoints, built once."""
-    pytest.importorskip("torch")
-    pytest.importorskip("transformers")
-    from families import FAMILIES, build
-
-    root = tmp_path_factory.mktemp("families")
-    return {family: build(family, root / family, model_dir) and root / family for family in FAMILIES}
+def checkpoints(tmp_path_factory):
+    """{family: directory} of check.py's tiny checkpoints, written once."""
+    root, tokenizers = tmp_path_factory.mktemp("families"), check.tokenizer_dir()
+    return {family: check.tiny_checkpoint(family, root / family, tokenizers) for family in check.FAMILIES}

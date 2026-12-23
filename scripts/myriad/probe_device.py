@@ -1,6 +1,6 @@
 """Measure what bounds a big model on the Neural Compute Stick 2.
 
-    .venv/bin/python scripts/probe_device.py [usb] [convert] [matmul] [capacity]
+    .venv/bin/python scripts/myriad/probe_device.py [usb] [convert] [matmul] [capacity]
 
 With no arguments it runs all four. The capacity step loads ever larger blocks
 and has hung the stick's firmware once; the engines' force reset recovers it.

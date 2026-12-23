@@ -7,11 +7,11 @@ A small HTTP server on 127.0.0.1 serves one page (demo.html) and streams events
 to it. The window opens on a one-time link that sets a session cookie
 (HttpOnly, SameSite=Strict). Every other request needs that cookie and a
 127.0.0.1 Host header, and POSTs need a same-origin Origin, so other pages in
-the browser can't drive the stick.
+the browser can't drive the hardware.
 
-One worker thread owns the engine: the stick takes one caller at a time, and a
-process killed mid-inference can hang its firmware, so quitting waits for the
-pass in flight to finish.
+One worker thread owns the engine: a device may take one caller at a time (the
+stick does), and a process killed mid-inference can hang its firmware, so
+quitting waits for the pass in flight to finish.
 """
 
 import argparse
@@ -145,7 +145,7 @@ class Worker(threading.Thread):
     COMMANDS = ("load", "ask", "reset", "rescan")
 
     def __init__(self, hub):
-        super().__init__(name="stick-worker")
+        super().__init__(name="demo-worker")
         self.hub = hub
         self.commands = queue.Queue()
         self.stop_generating = threading.Event()
@@ -190,7 +190,7 @@ class Worker(threading.Thread):
 
     def rescan(self):
         """Check which backends can run (after plugging a device in). The one in use
-        isn't probed: listing devices while the stick runs a model can disturb it."""
+        isn't probed: listing devices while one runs a model can disturb it (the stick's does)."""
         in_use = self.loaded and self.loaded["device"]
         self.devices = [{"id": b.name, "label": b.label, "short": b.short, "accelerator": b.accelerator,
                          "link": b.link, "reason": None if b.name == in_use else b.unavailable(),
@@ -203,7 +203,7 @@ class Worker(threading.Thread):
 
     def release(self):
         self.engine = self.conversation = self.loaded = None
-        gc.collect()  # closes the stick before the next model opens it
+        gc.collect()  # closes the device before the next model opens it
 
     def load(self, model, device, weights, context, block, drafter):
         self.release()
@@ -226,7 +226,8 @@ class Worker(threading.Thread):
         info = {"model": model, "name": MODELS[model]["name"], "family": MODELS[model]["family"], "device": device,
                 "device_label": backend.label, "short": backend.short, "link": backend.link, "sensor": backend.sensor,
                 "stage_labels": backend.stage_labels, "context": context, "layers": c.layers,
-                "features": features(c, MODELS[model].get("qat", False)), "drafter": guesser.name if guesser else None,
+                "features": features(c, MODELS[model].get("qat", False)), "tokens_per_pass": engine.block,
+                "drafter": guesser.name if guesser else None,
                 "guesses": drafter if guesser else "off",
                 "shape": {"hidden": c.hidden, "heads": c.heads, "kv_heads": c.kv_heads, "head_dim": c.head_dim,
                           "ffn": c.ffn, "vocab": c.vocab},
@@ -436,13 +437,13 @@ def serve(port=0):
     port = server.server_address[1]
     server.RequestHandlerClass = make_handler(hub, worker, session, launch_code, done, port)
     worker.start()
-    threading.Thread(target=server.serve_forever, name="stick-http", daemon=True).start()
+    threading.Thread(target=server.serve_forever, name="demo-http", daemon=True).start()
 
     def shutdown():
         done.set()
         worker.stop_generating.set()
         worker.submit("quit", {})
-        worker.join()  # lets the pass in flight finish: killing it can hang the stick
+        worker.join()  # lets the pass in flight finish: killing it can hang a device
         server.shutdown()
         server.server_close()
 

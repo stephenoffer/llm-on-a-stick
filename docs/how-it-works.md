@@ -1,15 +1,17 @@
-# How it works
+# How the stick backend works
 
-The Intel Neural Compute Stick 2 is a USB stick holding a Movidius Myriad X VPU, built
-in 2018 to run CNNs. It has 512 MB of memory and computes only in FP16. Intel dropped its
-plugin after OpenVINO 2022.3 and never built it for macOS on Apple Silicon. A
-straight port of a language model runs, but every answer comes out as garbage. This page
-covers what it took to get good answers, then how models bigger than the stick run, and
-how the project checks itself.
+stickllm's first backend, and the hardest one it has, is the Intel Neural Compute Stick 2:
+a USB device holding a Movidius Myriad X VPU, built in 2018 to run CNNs. It has 512 MB of
+memory and computes only in FP16. Intel dropped its plugin after OpenVINO 2022.3 and never
+built it for macOS on Apple Silicon. A straight port of a language model runs, but every
+answer comes out as garbage. This page covers what it took to get good answers, then how
+models bigger than the stick run, and how the project checks itself. Most of the fixes
+live in `stickllm/backends/openvino/`; the ones any FP16 device needs (calibration,
+quantization, the residual scale) live in the shared code, for other backends to use.
 
 ## What it took
 
-1. **Build the runtime.** `scripts/build_openvino.sh` builds OpenVINO 2022.3.2 (the
+1. **Build the runtime.** `scripts/myriad/build_openvino.sh` builds OpenVINO 2022.3.2 (the
    last release with MYRIAD) natively for arm64 macOS. The plugin, the XLink USB stack
    and the Python bindings all build from stock sources against Homebrew's libusb; the
    only build fix is telling CMake 4 to accept the 2022-era submodules. The stick's
@@ -88,20 +90,22 @@ does.
 
 How the families are checked:
 
-- `tests/families.py` builds a tiny random checkpoint for each family with transformers.
-  The numpy reference matches transformers' float32 logits on all 10 (relative error
+- `stickllm/check.py` writes a tiny random checkpoint of each family with numpy, which
+  transformers loads as its own with no missing or unexpected tensors. The numpy
+  reference matches transformers' float32 logits on all 10 (relative error
   under 2e-4). Breaking any one trait (a soft-cap, local RoPE, LongRoPE, NoPE layers,
   query/key norms, a multiplier) makes its test fail.
 - Every backend that can run on the machine, loaded the way the app loads it, tracks the
-  reference on those checkpoints at cosine above 0.999 (`tests/test_backends.py`); so do
-  both OpenVINO engines, resident and streamed (`tests/test_family_engines.py`).
+  reference on those checkpoints at cosine above 0.999 (`stickllm --check`, and
+  `tests/test_backends.py` for every backend at once); so do both OpenVINO engines,
+  resident and streamed (`tests/openvino/test_family_engines.py`).
 - Real checkpoints against transformers (`scripts/check_hf.py`): Qwen2.5 0.5B, Gemma 3
   270M, Granite 4.0 350M and Qwen3 0.6B, largest relative logit difference 1.3e-5 or
   less, same top token at every position.
 - Chat templates render exactly like `apply_chat_template` for 14 models, with and
   without a system prompt.
-- Real models on the stick (`scripts/check_stick.py`, int4, a chat prompt plus 24 new
-  tokens). "Same weights" compares against the float32 reference using the dequantized
+- Real models on the stick (`stickllm --check --device myriad --model KEY`, int4, a
+  chat prompt plus 24 new tokens). "Same weights" compares against the float32 reference using the dequantized
   weights the stick receives, so the gap is the stick's FP16 arithmetic. "Float32
   model" compares against the original, so it adds what quantization costs:
 
@@ -189,12 +193,14 @@ repeated a list.
 .venv/bin/python -m pytest
 ```
 
-- `test_backends.py`: every backend that can run here against the reference, on a tiny
-  checkpoint of each family, through the same `Backend.load` the app uses; plus device
-  selection and plugin discovery.
+- `test_backends.py`: every backend that can run here passes `stickllm --check`'s
+  check: against the reference on a tiny checkpoint of each family, through the same
+  `Backend.load` the app uses. Also that the check catches faulty engines, device
+  selection, plugin discovery, and that a plugin that fails to import leaves the apps
+  working.
 - `test_families.py`: the reference against transformers on those checkpoints, and the
   residual scale changes nothing.
-- `test_family_engines.py`: both OpenVINO engines against the reference on them.
+- `openvino/test_family_engines.py`: both OpenVINO engines against the reference on them.
 - `test_cpu_reference.py`: SmolLM2's reference against transformers.
 - `test_templates.py`: 14 models' chat templates against `apply_chat_template`.
 - `test_models.py`: every registered config parses, fits the context, and shares a
@@ -205,7 +211,7 @@ repeated a list.
   Q4_0 grid is exact for weights on it, and the gain split picks the smaller error.
 - `test_calibrate.py`: the shift formula matches the plugin's, and the residual scale
   keeps the stream inside FP16.
-- `test_stream.py`, `test_stick.py`: SmolLM2 on each OpenVINO engine tracks the
+- `openvino/test_stream.py`, `openvino/test_stick.py`: SmolLM2 on each OpenVINO engine tracks the
   reference, and a pass reports per-stage device time, even when its graph came from the
   cache and when the plugin runs stages in parallel.
 - `test_chat.py`: cache reuse between turns, dropping old turns when the context fills.
